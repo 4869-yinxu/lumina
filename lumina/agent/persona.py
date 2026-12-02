@@ -94,6 +94,19 @@ class PersonaStore:
         self._save()
         return {"bound": True, "id": pid, "scope": scope, "target": str(target)}
 
+    def unbind(self, scope: str, target=None) -> dict:
+        b = self.data["bindings"]
+        if scope == "global":
+            b["global"] = None
+        elif scope == "group":
+            b["groups"].pop(str(target), None)
+        elif scope == "user":
+            b["users"].pop(str(target), None)
+        else:
+            return {"error": "scope 只能是 global/group/user"}
+        self._save()
+        return {"unbound": True, "scope": scope, "target": str(target or "")}
+
     def resolve(self, group_id, user_id) -> str | None:
         personas = self.data["personas"]
         b = self.data["bindings"]

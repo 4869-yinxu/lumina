@@ -1,0 +1,3 @@
+name: rvc_svc
+version: 1.0.0
+description: RVC/SVC AI 音色翻唱网易云歌曲（对接 RVCSVC-API 后端）

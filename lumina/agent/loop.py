@@ -202,9 +202,9 @@ class Agent:
         disclosed: set | None = None,
         max_steps: int | None = None,
     ) -> str:
-        level = context.get("level", "developer")
+        level = context.get("level", "user")
         disclosed = set(disclosed) if disclosed is not None else set(ALWAYS_ON)
-        tools = self.registry.openai_tools_for(disclosed, level)
+        tools = self.registry.openai_tools_for(disclosed, level, context)
         steps = max_steps if max_steps is not None else self.settings.max_steps
         for _ in range(steps):
             resp = await self.provider.complete(messages, tools)
@@ -213,7 +213,7 @@ class Agent:
                 return msg.content or "（无回复）"
             messages.append(msg)
             for tc in msg.tool_calls:
-                tool = self.registry.get(tc.name, level)
+                tool = self.registry.get(tc.name, level, context)
                 if tool is None:
                     result = {"error": f"工具 {tc.name} 不可用或无权限"}
                 else:
@@ -224,7 +224,7 @@ class Agent:
                 if tc.name == "search_tools":
                     for m in result.get("matches", []):
                         disclosed.add(m["name"])
-                    tools = self.registry.openai_tools_for(disclosed, level)
+                    tools = self.registry.openai_tools_for(disclosed, level, context)
                 messages.append(
                     ChatMessage(
                         role="tool",
@@ -301,8 +301,14 @@ class Agent:
                     image_b64s.append(b64)
         return image_b64s
 
-    async def handle_message(self, event: MessageEvent) -> str:
-        scope = self._scope(event)
+    async def handle_message(
+        self,
+        event: MessageEvent,
+        *,
+        level_override: str | None = None,
+        scope_override: str | None = None,
+    ) -> str:
+        scope = scope_override or self._scope(event)
         label = event.sender_nickname or str(event.user_id)
         text = event.raw_message or "[图片]"
         text_content = (
@@ -312,11 +318,12 @@ class Agent:
 
         image_b64s = await self._collect_images(event)
 
-        level = (
-            self.permission_store.get_level(event.user_id)
-            if self.permission_store
-            else "developer"
-        )
+        if level_override is not None:
+            level = level_override
+        elif self.permission_store:
+            level = self.permission_store.get_level(event.user_id)
+        else:
+            level = "developer"
         context = {
             "scope": scope,
             "user_id": event.user_id,

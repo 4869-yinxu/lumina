@@ -51,11 +51,13 @@ from lumina.agent.memes import (
     list_memes_tool,
 )
 from lumina.agent.profile import UserProfileStore
+from lumina.agent.rvc_svc import RvcSvcManager
 from lumina.agent.stats import StatsStore
 from lumina.agent.tool_retriever import ToolRetriever
 from lumina.agent.reminders import (
     ReminderScheduler,
     _set_agent,
+    _set_permission_store,
     cancel_reminder_tool,
     list_reminders_tool,
     schedule_cron_tool,
@@ -86,6 +88,18 @@ async def main() -> None:
     settings = get_settings()
     data_dir = Path(settings.db_path).parent
     data_dir.mkdir(parents=True, exist_ok=True)
+
+    # 覆盖管理台持久化的运行时配置
+    runtime_cfg_path = data_dir / "runtime_config.json"
+    if runtime_cfg_path.exists():
+        try:
+            overrides = json.loads(runtime_cfg_path.read_text(encoding="utf-8"))
+            if isinstance(overrides, dict):
+                for k, v in overrides.items():
+                    if hasattr(settings, k) and v is not None:
+                        setattr(settings, k, v)
+        except Exception:  # noqa: BLE001
+            pass
 
     # allowlist = env + 管理台保存的 JSON
     allowlist_path = data_dir / "allowlist.json"
@@ -140,11 +154,14 @@ async def main() -> None:
 
     permission_store = PermissionStore(str(data_dir / "permissions.json"))
     if not permission_store.data.get("developer"):
-        permission_store.grant("2337302325", "developer")  # 4869 作为默认开发者
+        for dev_id in settings.default_developers:
+            permission_store.grant(dev_id, "developer", actor="startup-config")
+    registry.set_permission_store(permission_store)
+    _set_permission_store(permission_store)
     registry.add(list_permissions_tool(permission_store))
     registry.add(grant_permission_tool(permission_store))
     registry.add(revoke_permission_tool(permission_store))
-    registry.add(set_risky_permission_tool(registry, allowlist_path))
+    registry.add(set_risky_permission_tool(registry, allowlist_path, permission_store))
 
     skill_store = SkillStore(str(data_dir / "skills.json"))
     if not any(s.get("name") == "发说说" for s in skill_store.list_skills()):
@@ -203,6 +220,8 @@ async def main() -> None:
         except Exception as e:  # noqa: BLE001
             logger.warning("MCP %s start failed: %s", scfg.get("name"), e)
 
+    rvc_svc = RvcSvcManager(data_dir)
+
     # plugins：内置插件（随项目分发的 plugins/）+ 用户插件（data/plugins）
     builtin_plugins_dir = Path(__file__).parent.parent / "plugins"
     plugin_manager = PluginManager([str(builtin_plugins_dir), str(data_dir / "plugins")])
@@ -215,6 +234,7 @@ async def main() -> None:
             "meme_store": meme_store,
             "stats": stats_store,
             "data_dir": str(data_dir),
+            "rvc_svc": rvc_svc,
         },
     )
 
@@ -304,6 +324,11 @@ async def main() -> None:
     state.task = task_store
     state.meme = meme_store
     state.profile = profile_store
+    state.group_config = group_config
+    state.stats = stats_store
+    state.client = client
+    state.rvc = rvc_svc
+    state.data_dir = data_dir
     state.mcp_clients = mcp_clients
     state.mcp_config_path = Path(settings.mcp_config)
 

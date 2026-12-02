@@ -62,6 +62,22 @@ class KnowledgeBase:
         await conn.close()
         return {"deleted": True, "id": doc_id}
 
+    async def update(self, doc_id: int, text: str, namespace: str | None = None) -> dict:
+        conn = await self._conn()
+        if namespace is not None:
+            await conn.execute(
+                "UPDATE kb_docs SET text=?, namespace=? WHERE id=?",
+                (text, namespace, doc_id),
+            )
+        else:
+            await conn.execute(
+                "UPDATE kb_docs SET text=? WHERE id=?",
+                (text, doc_id),
+            )
+        await conn.commit()
+        await conn.close()
+        return {"updated": True, "id": doc_id}
+
     async def all_docs(self, limit: int = 200) -> list[dict]:
         conn = await self._conn()
         cur = await conn.execute(

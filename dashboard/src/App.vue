@@ -1,64 +1,41 @@
 <template>
   <v-app>
-    <v-navigation-drawer v-if="showNav" :rail="rail" permanent>
-      <v-list nav density="comfortable">
-        <v-list-item
-          :prepend-avatar="undefined"
-          prepend-icon="mdi-robot"
-          :title="rail ? '' : 'lumina'"
-          :subtitle="rail ? '' : '管理台'"
-        />
-        <v-divider />
-        <v-list-item
-          v-for="item in nav"
-          :key="item.to"
-          :to="item.to"
-          :prepend-icon="item.icon"
-          :title="item.title"
-          :value="item.to"
-        />
-      </v-list>
-    </v-navigation-drawer>
+    <component :is="layoutComponent" />
 
-    <v-app-bar v-if="showNav" color="primary" density="comfortable">
-      <v-app-bar-nav-icon v-if="!$vuetify.display.mobile" @click="rail = !rail" />
-      <v-app-bar-title>Lumina 管理台</v-app-bar-title>
-      <v-spacer />
-      <v-btn icon="mdi-logout" @click="logout" />
-    </v-app-bar>
-
-    <v-main>
-      <router-view />
-    </v-main>
+    <v-snackbar
+      v-model="toast.visible"
+      :color="toast.color"
+      :timeout="toast.timeout"
+      location="top right"
+      variant="elevated"
+    >
+      {{ toast.message }}
+      <template #actions>
+        <v-btn variant="text" size="small" @click="toast.visible = false">关闭</v-btn>
+      </template>
+    </v-snackbar>
   </v-app>
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { computed, onMounted } from 'vue'
+import { useRoute } from 'vue-router'
+import { useTheme } from 'vuetify'
+import BlankLayout from './layouts/BlankLayout.vue'
+import MainLayout from './layouts/MainLayout.vue'
+import { useAppStore } from './stores/app'
+import { useToastStore } from './stores/toast'
 
 const route = useRoute()
-const router = useRouter()
-const rail = ref(false)
+const toast = useToastStore()
+const app = useAppStore()
+const vuetifyTheme = useTheme()
 
-const showNav = computed(() => route.path !== '/login')
+const layoutComponent = computed(() =>
+  route.meta?.layout === 'blank' ? BlankLayout : MainLayout,
+)
 
-const nav = [
-  { to: '/', title: '概览', icon: 'mdi-view-dashboard' },
-  { to: '/providers', title: '供应商', icon: 'mdi-server' },
-  { to: '/tools', title: '工具', icon: 'mdi-tools' },
-  { to: '/personas', title: '人设', icon: 'mdi-account-cog' },
-  { to: '/extensions', title: '扩展', icon: 'mdi-puzzle' },
-  { to: '/permissions', title: '权限', icon: 'mdi-shield-account' },
-  { to: '/conversations', title: '对话记录', icon: 'mdi-message-text' },
-  { to: '/reminders', title: '定时任务', icon: 'mdi-clock-outline' },
-  { to: '/kb', title: '知识库', icon: 'mdi-database' },
-  { to: '/chat', title: '聊天测试', icon: 'mdi-chat' },
-  { to: '/logs', title: '日志', icon: 'mdi-console' },
-]
-
-function logout() {
-  localStorage.removeItem('lumina_token')
-  router.push('/login')
-}
+onMounted(() => {
+  vuetifyTheme.global.name.value = app.theme
+})
 </script>

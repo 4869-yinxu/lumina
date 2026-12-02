@@ -7,8 +7,8 @@ def search_tools_tool(registry: ToolRegistry) -> Tool:
     async def run(arguments: dict, context: dict | None = None) -> dict:
         query = arguments.get("query", "") or ""
         category = arguments.get("category", "") or ""
-        level = (context or {}).get("level", "developer")
-        matches = registry.search(query, category, level)
+        level = (context or {}).get("level", "user")
+        matches = registry.search(query, category, level, context)
         matches = sorted(matches, key=lambda t: t.name)[:15]
         return {
             "query": query,

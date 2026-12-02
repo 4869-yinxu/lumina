@@ -31,12 +31,13 @@ class Settings(BaseSettings):
     embedding_model: str = "bge-m3"
 
     allow_risky: Annotated[list[str], NoDecode] = []
+    default_developers: Annotated[list[str], NoDecode] = []
     max_steps: int = 12
     db_path: str = "data/lumina.db"
 
-    @field_validator("allow_risky", mode="before")
+    @field_validator("allow_risky", "default_developers", mode="before")
     @classmethod
-    def _split_allow_risky(cls, v):
+    def _split_csv(cls, v):
         if isinstance(v, str):
             return [x.strip() for x in v.split(",") if x.strip()]
         return v

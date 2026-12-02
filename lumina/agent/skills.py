@@ -44,6 +44,22 @@ class SkillStore:
             self._save()
         return {"deleted": True, "id": sid}
 
+    def update(self, sid: str, name=None, trigger=None, prompt=None) -> dict:
+        s = self.data["skills"].get(sid)
+        if s is None:
+            return {"error": "技能不存在"}
+        if name is not None:
+            s["name"] = name
+        if trigger is not None:
+            if isinstance(trigger, list):
+                s["trigger"] = [str(t).strip() for t in trigger if str(t).strip()]
+            else:
+                s["trigger"] = [t.strip() for t in str(trigger).split(",") if t.strip()]
+        if prompt is not None:
+            s["prompt"] = prompt
+        self._save()
+        return {"updated": True, "id": sid}
+
     def match(self, message: str) -> list[dict]:
         """返回匹配的技能的 prompt 列表（按触发词命中）。"""
         out = []

@@ -21,7 +21,7 @@ class Tool:
     name: str
     description: str
     parameters: dict
-    risk: str = "safe"  # safe / risky / admin（forbidden 不加载）
+    risk: str = "safe"  # safe / risky / admin / developer（forbidden 不加载）
     category: str = ""
     run_func: Callable[[dict, dict], Awaitable[dict]] | None = None
     action_name: str | None = None
@@ -60,13 +60,22 @@ def action_to_tool(action: ActionSchema) -> Tool:
 
 
 class ToolRegistry:
-    def __init__(self, actions: list[ActionSchema], allow_risky: set[str] | None = None):
+    def __init__(
+        self,
+        actions: list[ActionSchema],
+        allow_risky: set[str] | None = None,
+        permission_store=None,
+    ):
         self._by_name: dict[str, Tool] = {}
         self._allow_risky = allow_risky or set()
+        self._permission_store = permission_store
         for a in actions:
             if a.risk == "forbidden":
                 continue
             self._by_name[a.name] = action_to_tool(a)
+
+    def set_permission_store(self, store) -> None:
+        self._permission_store = store
 
     def add(self, tool: Tool) -> None:
         self._by_name[tool.name] = tool
@@ -77,7 +86,18 @@ class ToolRegistry:
     def get_allow_risky(self) -> set[str]:
         return set(self._allow_risky)
 
-    def _enabled(self, tool: Tool, level: str = "developer") -> bool:
+    def _enabled(
+        self, tool: Tool, level: str = "developer", context: dict | None = None
+    ) -> bool:
+        if self._permission_store is not None and context is not None:
+            return self._permission_store.check_tool_acl(
+                tool.name,
+                tool.risk,
+                level,
+                user_id=context.get("user_id"),
+                group_id=context.get("group_id"),
+                global_allow_risky=self._allow_risky,
+            )
         rank = _LEVEL_RANK.get(level, 0)
         if tool.risk == "safe":
             return True
@@ -85,27 +105,43 @@ class ToolRegistry:
             return rank >= _LEVEL_RANK["vip"] and tool.name in self._allow_risky
         if tool.risk == "admin":
             return rank >= _LEVEL_RANK["svip"]
+        if tool.risk == "developer":
+            return rank >= _LEVEL_RANK["developer"]
         return False
 
     def all_tools(self) -> list[Tool]:
         return list(self._by_name.values())
 
-    def openai_tools(self, level: str = "developer") -> list[dict]:
-        return [t.to_openai() for t in self._by_name.values() if self._enabled(t, level)]
-
-    def openai_tools_for(self, names: set[str], level: str = "developer") -> list[dict]:
+    def openai_tools(
+        self, level: str = "developer", context: dict | None = None
+    ) -> list[dict]:
         return [
             t.to_openai()
             for t in self._by_name.values()
-            if t.name in names and self._enabled(t, level)
+            if self._enabled(t, level, context)
         ]
 
-    def search(self, query: str = "", category: str = "", level: str = "developer") -> list[Tool]:
+    def openai_tools_for(
+        self, names: set[str], level: str = "developer", context: dict | None = None
+    ) -> list[dict]:
+        return [
+            t.to_openai()
+            for t in self._by_name.values()
+            if t.name in names and self._enabled(t, level, context)
+        ]
+
+    def search(
+        self,
+        query: str = "",
+        category: str = "",
+        level: str = "developer",
+        context: dict | None = None,
+    ) -> list[Tool]:
         q = (query or "").strip().lower()
         cat = (category or "").strip()
         out = []
         for t in self._by_name.values():
-            if not self._enabled(t, level):
+            if not self._enabled(t, level, context):
                 continue
             if cat and t.category != cat:
                 continue
@@ -114,8 +150,10 @@ class ToolRegistry:
             out.append(t)
         return out
 
-    def get(self, name: str, level: str = "developer") -> Tool | None:
+    def get(
+        self, name: str, level: str = "developer", context: dict | None = None
+    ) -> Tool | None:
         tool = self._by_name.get(name)
-        if tool is None or not self._enabled(tool, level):
+        if tool is None or not self._enabled(tool, level, context):
             return None
         return tool

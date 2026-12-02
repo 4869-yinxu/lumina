@@ -1,26 +1,32 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import platform
 import secrets
+import sys
 import time
 from collections import deque
 from pathlib import Path
 
 import yaml
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from lumina.agent.loop import ALWAYS_ON
-from lumina.llm.provider_manager import ProviderManager
+from lumina.llm.base import ChatMessage
+from lumina.llm.provider_manager import ProviderManager, _resolve
+from lumina.llm.openai_compat import OpenAICompatProvider
 from lumina.mcp_client import McpClient, load_mcp_config, mcp_tool_to_agent_tool
 from lumina.onebot.events import MessageEvent
 
 START_TIME = time.time()
 LOG_BUFFER: deque[str] = deque(maxlen=300)
-AUTH_TOKENS: set[str] = set()
+AUTH_TOKENS: dict[str, float] = {}
+TOKEN_TTL_SECONDS = 86400
 DIST_DIR = Path(__file__).resolve().parent.parent / "dashboard" / "dist"
 
 
@@ -60,10 +66,28 @@ class AppState:
         self.mcp_config_path = None
         self.task = None
         self.meme = None
+        self.group_config = None
+        self.stats = None
+        self.client = None
+        self.rvc = None
+        self.data_dir = None
 
 
 state = AppState()
 app = FastAPI(title="lumina")
+
+
+def _is_token_valid(token: str) -> bool:
+    if not token:
+        return False
+    now = time.time()
+    exp = AUTH_TOKENS.get(token)
+    if exp is None:
+        return False
+    if exp < now:
+        AUTH_TOKENS.pop(token, None)
+        return False
+    return True
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
@@ -73,7 +97,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
             pw = state.settings.admin_password if state.settings else ""
             if pw:
                 token = request.headers.get("authorization", "").removeprefix("Bearer ")
-                if token not in AUTH_TOKENS:
+                if not token and path.startswith("/api/rvc/audio/"):
+                    token = request.query_params.get("token", "")
+                if not _is_token_valid(token):
                     return JSONResponse({"detail": "unauthorized"}, status_code=401)
         return await call_next(request)
 
@@ -122,7 +148,7 @@ async def login(req: Request):
     pw = state.settings.admin_password if state.settings else ""
     if not pw or body.get("password") == pw:
         token = secrets.token_hex(16)
-        AUTH_TOKENS.add(token)
+        AUTH_TOKENS[token] = time.time() + TOKEN_TTL_SECONDS
         return {"token": token}
     return JSONResponse({"detail": "wrong password"}, status_code=401)
 
@@ -134,16 +160,35 @@ async def status():
     for t in tools:
         by_risk[t.risk] = by_risk.get(t.risk, 0) + 1
     desc_map = {t.name: t.description for t in tools}
+    stats_history = {}
+    if state.stats and isinstance(state.stats.data, dict):
+        for k in sorted(state.stats.data.keys())[-14:]:
+            stats_history[k] = state.stats.data[k]
+    cfg = _load_cfg()
+    active_provider = getattr(state.provider, "default", "")
+    active_model = state.settings.deepseek_model if state.settings else ""
+    if getattr(state.provider, "providers", None) and active_provider in state.provider.providers:
+        active_model = getattr(state.provider.providers[active_provider], "_model", active_model) or active_model
     return {
         "bot_id": state.bot_id,
         "uptime_seconds": int(time.time() - START_TIME),
-        "model": state.settings.deepseek_model if state.settings else "",
-        "provider": getattr(state.provider, "default", ""),
+        "model": active_model,
+        "provider": active_provider,
         "tools_total": len(tools),
         "tools_by_risk": by_risk,
         "always_on": sorted(ALWAYS_ON),
         "always_on_zh": [desc_map.get(n, n) for n in sorted(ALWAYS_ON)],
         "allow_risky": sorted(state.allowlist),
+        "stats_today": state.stats.today() if state.stats else {"messages": 0, "posts": 0},
+        "stats_history": stats_history,
+        "counts": {
+            "providers": len(cfg.get("providers", []) or []),
+            "personas": len(state.persona.list_personas()) if state.persona else 0,
+            "plugins": len(state.plugins.list_plugins()) if state.plugins else 0,
+            "skills": len(state.skill.list_skills()) if state.skill else 0,
+            "reminders": len(state.scheduler.list_jobs()) if state.scheduler else 0,
+            "mcp_connected": len(state.mcp_clients),
+        },
     }
 
 
@@ -174,12 +219,47 @@ async def providers():
                 "model": p.get("model", ""),
                 "type": p.get("type", "chat"),
                 "base_url": p.get("base_url", ""),
+                "has_api_key": bool(p.get("api_key")),
             }
             for p in items
         ],
         "default": cfg.get("default_provider", ""),
         "fallback": cfg.get("fallback", []),
     }
+
+
+@app.post("/api/providers/default")
+async def set_default_provider(req: Request):
+    body = await req.json()
+    cfg = _load_cfg() or {}
+    if "default_provider" in body:
+        cfg["default_provider"] = body["default_provider"]
+    if "fallback" in body and isinstance(body["fallback"], list):
+        cfg["fallback"] = body["fallback"]
+    _save_providers(cfg)
+    return {"ok": True, "default": cfg.get("default_provider", ""), "fallback": cfg.get("fallback", [])}
+
+
+@app.post("/api/providers/{pid}/test")
+async def test_provider(pid: str):
+    cfg = _load_cfg()
+    items = cfg.get("providers", []) or []
+    target = next((p for p in items if p.get("id") == pid), None)
+    if not target:
+        return JSONResponse({"ok": False, "error": f"供应商 {pid} 不存在"}, status_code=404)
+    t0 = time.time()
+    try:
+        client = OpenAICompatProvider(
+            api_key=_resolve(target.get("api_key", "")),
+            base_url=_resolve(target.get("base_url", "")),
+            model=_resolve(target.get("model", "")),
+        )
+        resp = await client.complete([ChatMessage(role="user", content="ping")], [], max_tokens=16)
+        latency_ms = int((time.time() - t0) * 1000)
+        return {"ok": True, "latency_ms": latency_ms, "reply": resp.message.content}
+    except Exception as e:  # noqa: BLE001
+        latency_ms = int((time.time() - t0) * 1000)
+        return JSONResponse({"ok": False, "latency_ms": latency_ms, "error": str(e)}, status_code=502)
 
 
 @app.post("/api/providers")
@@ -211,9 +291,11 @@ async def update_provider(pid: str, req: Request):
     providers = (cfg or {}).get("providers", []) or []
     for p in providers:
         if p.get("id") == pid:
-            for key in ("base_url", "api_key", "model", "type"):
+            for key in ("base_url", "model", "type"):
                 if key in body:
                     p[key] = body[key]
+            if body.get("api_key"):
+                p["api_key"] = body["api_key"]
             break
     cfg["providers"] = providers
     _save_providers(cfg)
@@ -245,6 +327,8 @@ async def update_allowlist(req: Request):
             state.allowlist_path.write_text(json.dumps(sorted(names)), encoding="utf-8")
         except Exception:  # noqa: BLE001
             pass
+    if state.permission:
+        state.permission.record_audit("web-admin", "allowlist", "global", f"count={len(names)}")
     return {"ok": True, "allow": sorted(names)}
 
 
@@ -310,6 +394,24 @@ async def reminders():
     return {"reminders": []}
 
 
+@app.post("/api/reminders")
+async def create_reminder(req: Request):
+    if not state.scheduler:
+        return JSONResponse({"error": "scheduler not ready"}, status_code=503)
+    body = await req.json()
+    kind = body.get("kind", "once")
+    if kind == "cron":
+        return await state.scheduler.schedule_cron(body)
+    return await state.scheduler.schedule(body)
+
+
+@app.get("/api/reminders/history")
+async def reminders_history(limit: int = 50):
+    if state.scheduler:
+        return {"history": state.scheduler.list_history(limit=limit)}
+    return {"history": []}
+
+
 @app.post("/api/reminders/{job_id}/cancel")
 async def cancel_reminder(job_id: str):
     if state.scheduler:
@@ -317,11 +419,56 @@ async def cancel_reminder(job_id: str):
     return {"error": "scheduler not ready"}
 
 
+@app.post("/api/reminders/{job_id}/pause")
+async def pause_reminder(job_id: str):
+    if not state.scheduler:
+        return JSONResponse({"error": "scheduler not ready"}, status_code=503)
+    return state.scheduler.pause_job(job_id)
+
+
+@app.post("/api/reminders/{job_id}/resume")
+async def resume_reminder(job_id: str):
+    if not state.scheduler:
+        return JSONResponse({"error": "scheduler not ready"}, status_code=503)
+    return state.scheduler.resume_job(job_id)
+
+
+@app.post("/api/reminders/{job_id}/run")
+async def run_reminder_now(job_id: str):
+    if not state.scheduler:
+        return JSONResponse({"error": "scheduler not ready"}, status_code=503)
+    return await state.scheduler.trigger_job(job_id)
+
+
+@app.put("/api/reminders/{job_id}")
+async def update_reminder(job_id: str, req: Request):
+    if not state.scheduler:
+        return JSONResponse({"error": "scheduler not ready"}, status_code=503)
+    body = await req.json()
+    return state.scheduler.update_job(
+        job_id,
+        delay_seconds=body.get("delay_seconds"),
+        cron=body.get("cron"),
+        content=body.get("content"),
+        run_at=body.get("run_at"),
+    )
+
+
 @app.get("/api/kb")
-async def kb_docs():
-    if state.kb:
-        return {"docs": await state.kb.all_docs()}
-    return {"docs": []}
+async def kb_docs(namespace: str = "", q: str = ""):
+    if not state.kb:
+        return {"docs": []}
+    if q.strip():
+        if namespace.strip():
+            docs = await state.kb.query(namespace.strip(), q.strip(), limit=50)
+            return {"docs": [{"id": d["id"], "namespace": namespace.strip(), "text": d["text"]} for d in docs]}
+        all_items = await state.kb.all_docs(limit=200)
+        kw = q.strip().lower()
+        return {"docs": [d for d in all_items if kw in (d.get("text") or "").lower()]}
+    docs = await state.kb.all_docs()
+    if namespace.strip():
+        docs = [d for d in docs if d.get("namespace") == namespace.strip()]
+    return {"docs": docs}
 
 
 @app.post("/api/kb")
@@ -332,6 +479,17 @@ async def kb_add(req: Request):
     if not text or not state.kb:
         return {"error": "empty"}
     return await state.kb.add(ns, text)
+
+
+@app.put("/api/kb/{doc_id}")
+async def kb_update(doc_id: int, req: Request):
+    if not state.kb:
+        return JSONResponse({"error": "kb not ready"}, status_code=503)
+    body = await req.json()
+    text = (body.get("text") or "").strip()
+    if not text:
+        return JSONResponse({"error": "内容不能为空"}, status_code=400)
+    return await state.kb.update(doc_id, text, body.get("namespace"))
 
 
 @app.delete("/api/kb/{doc_id}")
@@ -346,25 +504,87 @@ async def kb_delete(doc_id: int):
 
 
 # ------------------------------------------------------------------------ chat
+def _web_session_uid(session_id) -> int:
+    if isinstance(session_id, int) and session_id >= 0:
+        return session_id
+    if isinstance(session_id, str) and session_id.isdigit():
+        return int(session_id)
+    return 0
+
+
 @app.post("/api/chat")
 async def chat(req: Request):
     body = await req.json()
     text = (body.get("message") or "").strip()
+    uid = _web_session_uid(body.get("session_id", 0))
+    scope = f"web:{uid}"
     if not text or not state.agent:
-        return {"reply": ""}
+        return {"reply": "", "latency_ms": 0, "scope": scope}
     event = MessageEvent(
-        "private", 0, None, [], text, int(time.time() * 1000), sender_nickname="web"
+        "private", uid, None, [], text, int(time.time() * 1000), sender_nickname="web-admin"
     )
+    t0 = time.time()
     try:
-        reply = await state.agent.handle_message(event)
+        reply = await state.agent.handle_message(
+            event, level_override="developer", scope_override=scope
+        )
     except Exception as e:  # noqa: BLE001
         reply = f"错误：{e}"
-    return {"reply": reply}
+    return {
+        "reply": reply,
+        "latency_ms": int((time.time() - t0) * 1000),
+        "scope": scope,
+    }
+
+
+@app.post("/api/chat/stream")
+async def chat_stream(req: Request):
+    body = await req.json()
+    text = (body.get("message") or "").strip()
+    uid = _web_session_uid(body.get("session_id", 0))
+    scope = f"web:{uid}"
+
+    async def gen():
+        def sse(payload: dict) -> str:
+            return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+        if not text or not state.agent:
+            yield sse({"type": "done", "reply": "", "latency_ms": 0})
+            return
+        yield sse({"type": "status", "message": "思考与工具调度中..."})
+        t0 = time.time()
+        event = MessageEvent(
+            "private", uid, None, [], text, int(time.time() * 1000), sender_nickname="web-admin"
+        )
+        try:
+            reply = await state.agent.handle_message(
+                event, level_override="developer", scope_override=scope
+            )
+        except Exception as e:  # noqa: BLE001
+            reply = f"错误：{e}"
+        chunk_size = 16
+        for i in range(0, len(reply), chunk_size):
+            yield sse({"type": "delta", "delta": reply[i : i + chunk_size]})
+            await asyncio.sleep(0.015)
+        yield sse({
+            "type": "done",
+            "reply": reply,
+            "latency_ms": int((time.time() - t0) * 1000),
+            "scope": scope,
+        })
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
 
 
 @app.get("/api/logs")
 async def logs():
     return {"logs": list(LOG_BUFFER)}
+
+
+@app.delete("/api/logs")
+async def clear_logs():
+    LOG_BUFFER.clear()
+    return {"cleared": True}
 
 
 @app.get("/api/personas")
@@ -400,19 +620,87 @@ async def update_persona(pid: str, req: Request):
     return {"error": "persona not ready"}
 
 
+@app.post("/api/personas/bind")
+async def bind_persona(req: Request):
+    body = await req.json()
+    if state.persona:
+        return state.persona.bind(
+            body.get("id", ""),
+            body.get("scope", "global"),
+            body.get("target"),
+        )
+    return {"error": "persona not ready"}
+
+
+@app.post("/api/personas/unbind")
+async def unbind_persona(req: Request):
+    body = await req.json()
+    if state.persona:
+        return state.persona.unbind(body.get("scope", "group"), body.get("target"))
+    return {"error": "persona not ready"}
+
+
 @app.get("/api/permissions")
 async def permissions():
     if state.permission:
-        return {"permissions": state.permission.list_permissions()}
-    return {"permissions": {}}
+        return state.permission.list_all()
+    return {"permissions": {}, "group_policies": {}, "user_policies": {}, "audit_log": []}
 
 
 @app.post("/api/permissions")
 async def permission_grant(req: Request):
     body = await req.json()
     if state.permission:
-        return state.permission.grant(body.get("user_id"), body.get("level", ""))
+        return state.permission.grant(body.get("user_id"), body.get("level", ""), actor="web-admin")
     return {"error": "permission not ready"}
+
+
+@app.post("/api/permissions/revoke")
+async def permission_revoke(req: Request):
+    body = await req.json()
+    if state.permission:
+        return state.permission.revoke(body.get("user_id"), actor="web-admin")
+    return {"error": "permission not ready"}
+
+
+@app.post("/api/permissions/group-policy")
+async def permission_group_policy(req: Request):
+    if not state.permission:
+        return JSONResponse({"error": "permission not ready"}, status_code=503)
+    body = await req.json()
+    return state.permission.set_group_policy(
+        body.get("group_id", ""),
+        disabled_tools=body.get("disabled_tools"),
+        allowed_risky=body.get("allowed_risky"),
+        actor="web-admin",
+    )
+
+
+@app.delete("/api/permissions/group-policy/{gid}")
+async def permission_group_policy_del(gid: str):
+    if not state.permission:
+        return JSONResponse({"error": "permission not ready"}, status_code=503)
+    return state.permission.delete_group_policy(gid, actor="web-admin")
+
+
+@app.post("/api/permissions/user-policy")
+async def permission_user_policy(req: Request):
+    if not state.permission:
+        return JSONResponse({"error": "permission not ready"}, status_code=503)
+    body = await req.json()
+    return state.permission.set_user_policy(
+        body.get("user_id", ""),
+        allowed_tools=body.get("allowed_tools"),
+        denied_tools=body.get("denied_tools"),
+        actor="web-admin",
+    )
+
+
+@app.delete("/api/permissions/user-policy/{uid}")
+async def permission_user_policy_del(uid: str):
+    if not state.permission:
+        return JSONResponse({"error": "permission not ready"}, status_code=503)
+    return state.permission.delete_user_policy(uid, actor="web-admin")
 
 
 @app.get("/api/skills")
@@ -436,6 +724,19 @@ async def skills_create(req: Request):
 async def skills_delete(sid: str):
     if state.skill:
         return state.skill.delete(sid)
+    return {"error": "skill not ready"}
+
+
+@app.put("/api/skills/{sid}")
+async def skills_update(sid: str, req: Request):
+    body = await req.json()
+    if state.skill:
+        return state.skill.update(
+            sid,
+            name=body.get("name"),
+            trigger=body.get("trigger"),
+            prompt=body.get("prompt"),
+        )
     return {"error": "skill not ready"}
 
 
@@ -464,7 +765,18 @@ async def plugin_stop(name: str):
 async def mcp_list():
     servers = load_mcp_config(str(state.mcp_config_path) if state.mcp_config_path else "")
     loaded = {c.name for c in state.mcp_clients}
-    return {"servers": [{"name": s.get("name"), "command": s.get("command"), "loaded": s.get("name") in loaded} for s in servers]}
+    return {
+        "servers": [
+            {
+                "name": s.get("name"),
+                "command": s.get("command"),
+                "args": s.get("args", []),
+                "env_keys": list((s.get("env") or {}).keys()),
+                "loaded": s.get("name") in loaded,
+            }
+            for s in servers
+        ]
+    }
 
 
 @app.post("/api/mcp")
@@ -506,6 +818,272 @@ async def mcp_stop(name: str):
     return {"error": f"MCP {name} 未运行"}
 
 
+@app.post("/api/mcp/{name}/start")
+async def mcp_start(name: str):
+    if any(c.name == name for c in state.mcp_clients):
+        return {"ok": True, "name": name, "already_running": True}
+    servers = load_mcp_config(str(state.mcp_config_path) if state.mcp_config_path else "")
+    target = next((s for s in servers if s.get("name") == name), None)
+    if not target:
+        return JSONResponse({"error": f"MCP {name} 不存在"}, status_code=404)
+    client = McpClient(
+        name,
+        target.get("command", ""),
+        target.get("args", []) or [],
+        target.get("env", {}) or {},
+    )
+    try:
+        await client.start()
+        for t in await client.list_tools():
+            state.registry.add(mcp_tool_to_agent_tool(client, t, risk=target.get("risk", "safe")))
+        state.mcp_clients.append(client)
+        return {"ok": True, "name": name}
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+@app.delete("/api/mcp/{name}")
+async def mcp_delete(name: str):
+    for c in list(state.mcp_clients):
+        if c.name == name:
+            await c.close()
+            state.mcp_clients.remove(c)
+    if state.mcp_config_path:
+        servers = load_mcp_config(str(state.mcp_config_path))
+        servers = [s for s in servers if s.get("name") != name]
+        state.mcp_config_path.write_text(
+            yaml.safe_dump({"servers": servers}, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+    return {"deleted": True, "name": name}
+
+
+# ---------------------------------------------------------------- group & config
+@app.get("/api/groups")
+async def groups_list():
+    if state.group_config:
+        return {"groups": state.group_config.data}
+    return {"groups": {}}
+
+
+@app.put("/api/groups/{gid}")
+async def group_update(gid: str, req: Request):
+    if not state.group_config:
+        return JSONResponse({"error": "group_config not ready"}, status_code=503)
+    body = await req.json()
+    mode = body.get("reply_mode", "mention_only")
+    if mode not in ("mention_only", "all"):
+        return JSONResponse({"error": "reply_mode 只能是 mention_only 或 all"}, status_code=400)
+    return state.group_config.set_reply_mode(gid, mode)
+
+
+@app.delete("/api/groups/{gid}")
+async def group_delete(gid: str):
+    if state.group_config and gid in state.group_config.data:
+        del state.group_config.data[gid]
+        state.group_config._save()
+    return {"deleted": True, "group_id": gid}
+
+
+@app.get("/api/config")
+async def config_get():
+    s = state.settings
+    if not s:
+        return {"config": {}, "secrets": {}, "system": {}}
+    return {
+        "config": {
+            "deepseek_model": s.deepseek_model,
+            "deepseek_base_url": s.deepseek_base_url,
+            "max_steps": s.max_steps,
+            "timezone": s.timezone,
+            "ollama_url": s.ollama_url,
+            "embedding_model": s.embedding_model,
+            "snowluma_http_url": s.snowluma_http_url,
+            "snowluma_ws_url": s.snowluma_ws_url,
+            "reverse_host": s.reverse_host,
+            "reverse_port": s.reverse_port,
+        },
+        "secrets": {
+            "has_deepseek_key": bool(s.deepseek_api_key),
+            "has_tavily_key": bool(s.tavily_api_key),
+            "has_admin_password": bool(s.admin_password),
+            "has_snowluma_http_token": bool(s.snowluma_http_token),
+            "has_snowluma_ws_token": bool(s.snowluma_ws_token),
+        },
+        "system": {
+            "python": sys.version.split()[0],
+            "platform": platform.platform(),
+            "db_path": s.db_path,
+            "providers_config": s.providers_config,
+            "mcp_config": s.mcp_config,
+            "uptime_seconds": int(time.time() - START_TIME),
+        },
+    }
+
+
+@app.put("/api/config")
+async def config_update(req: Request):
+    if not state.settings:
+        return JSONResponse({"error": "settings not ready"}, status_code=503)
+    body = await req.json()
+    editable = (
+        "deepseek_model",
+        "deepseek_base_url",
+        "max_steps",
+        "timezone",
+        "ollama_url",
+        "embedding_model",
+        "snowluma_http_url",
+        "snowluma_ws_url",
+    )
+    secret_editable = ("deepseek_api_key", "tavily_api_key", "admin_password")
+
+    data_dir = state.data_dir or Path(state.settings.db_path).parent
+    cfg_file = data_dir / "runtime_config.json"
+    saved = {}
+    if cfg_file.exists():
+        try:
+            saved = json.loads(cfg_file.read_text(encoding="utf-8")) or {}
+        except Exception:  # noqa: BLE001
+            saved = {}
+
+    for k in editable:
+        if k in body and body[k] is not None:
+            val = int(body[k]) if k == "max_steps" else str(body[k])
+            setattr(state.settings, k, val)
+            saved[k] = val
+
+    for k in secret_editable:
+        val = (body.get(k) or "").strip() if isinstance(body.get(k), str) else ""
+        if val:
+            setattr(state.settings, k, val)
+            saved[k] = val
+
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg_file.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Apply live changes to runtime services
+    if state.provider is not None:
+        _rebuild_provider(_load_cfg())
+    if state.client is not None and "snowluma_http_url" in body:
+        import httpx as _httpx
+        new_http = str(state.settings.snowluma_http_url).rstrip("/")
+        if new_http != state.client.http_url:
+            state.client.http_url = new_http
+            try:
+                await state.client._http.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+            state.client._http = _httpx.AsyncClient(base_url=new_http, timeout=30.0)
+        state.client.ws_url = state.settings.snowluma_ws_url
+    if state.scheduler is not None and "timezone" in body:
+        state.scheduler.timezone = state.settings.timezone
+    if state.registry is not None and (body.get("tavily_api_key") or "").strip():
+        from lumina.agent.websearch import web_search_tool
+        state.registry.add(web_search_tool(state.settings.tavily_api_key))
+
+    return {"ok": True, "persisted": True}
+
+
+# ------------------------------------------------------------------ rvc / svc
+@app.get("/api/rvc/config")
+async def rvc_config_get():
+    if not state.rvc:
+        return JSONResponse({"error": "rvc_svc not ready"}, status_code=503)
+    return state.rvc.get_config()
+
+
+@app.put("/api/rvc/config")
+async def rvc_config_put(req: Request):
+    if not state.rvc:
+        return JSONResponse({"error": "rvc_svc not ready"}, status_code=503)
+    body = await req.json()
+    return state.rvc.update_config(body)
+
+
+@app.get("/api/rvc/health")
+async def rvc_health():
+    if not state.rvc:
+        return JSONResponse({"error": "rvc_svc not ready"}, status_code=503)
+    rvc_res, svc_res = await asyncio.gather(
+        state.rvc.check_backend("rvc"),
+        state.rvc.check_backend("svc"),
+    )
+    return {"rvc": rvc_res, "svc": svc_res}
+
+
+@app.get("/api/rvc/search")
+async def rvc_search(keyword: str = "", limit: int = 10):
+    if not state.rvc:
+        return JSONResponse({"error": "rvc_svc not ready"}, status_code=503)
+    try:
+        songs = await state.rvc.search_songs(keyword, limit=limit)
+        return {"songs": songs}
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"error": f"搜歌失败: {e}"}, status_code=502)
+
+
+@app.post("/api/rvc/models/refresh")
+async def rvc_refresh_models(req: Request):
+    if not state.rvc:
+        return JSONResponse({"error": "rvc_svc not ready"}, status_code=503)
+    body = await req.json()
+    api_type = body.get("api_type", "rvc")
+    try:
+        models = await state.rvc.refresh_models(api_type)
+        return {"ok": True, "api_type": api_type, "models": models}
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"error": f"刷新 {api_type.upper()} 模型失败: {e}"}, status_code=502)
+
+
+@app.post("/api/rvc/cover")
+async def rvc_start_cover(req: Request):
+    if not state.rvc:
+        return JSONResponse({"error": "rvc_svc not ready"}, status_code=503)
+    body = await req.json()
+    song_id = body.get("song_id")
+    model_name = (body.get("model_name") or "").strip()
+    if not song_id or not model_name:
+        return JSONResponse({"error": "请选择歌曲和音色模型"}, status_code=400)
+    task = state.rvc.start_cover_task(
+        song_id=song_id,
+        song_name=body.get("song_name", str(song_id)),
+        model_name=model_name,
+        api_type=body.get("api_type", "rvc"),
+        key_shift=body.get("key_shift", 0),
+        vocal_vol=body.get("vocal_vol", 0),
+        inst_vol=body.get("inst_vol", 0),
+    )
+    return {"ok": True, "task": task}
+
+
+@app.get("/api/rvc/tasks")
+async def rvc_tasks():
+    if not state.rvc:
+        return {"tasks": []}
+    return {"tasks": state.rvc.list_tasks()}
+
+
+@app.delete("/api/rvc/tasks/{task_id}")
+async def rvc_delete_task(task_id: str):
+    if not state.rvc:
+        return JSONResponse({"error": "rvc_svc not ready"}, status_code=503)
+    return state.rvc.delete_task(task_id)
+
+
+@app.get("/api/rvc/audio/{filename}")
+async def rvc_audio(filename: str):
+    if not state.rvc:
+        return JSONResponse({"error": "rvc_svc not ready"}, status_code=503)
+    safe_name = Path(filename).name
+    if safe_name != filename:
+        return JSONResponse({"error": "invalid filename"}, status_code=400)
+    target = (state.rvc.output_dir / safe_name).resolve()
+    if not target.is_file() or target.parent != state.rvc.output_dir.resolve():
+        return JSONResponse({"error": "audio not found"}, status_code=404)
+    return FileResponse(target)
+
+
 # ----------------------------------------------------------------- static SPA
 if DIST_DIR.exists():
     app.mount("/assets", StaticFiles(directory=DIST_DIR / "assets"), name="assets")
@@ -521,6 +1099,8 @@ async def index():
 
 @app.get("/{full_path:path}")
 async def spa_fallback(full_path: str):
+    if full_path == "api" or full_path.startswith("api/"):
+        return JSONResponse({"detail": "not found"}, status_code=404)
     f = DIST_DIR / full_path
     if f.is_file():
         return FileResponse(f)

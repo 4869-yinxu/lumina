@@ -1,20 +1,44 @@
 import axios from 'axios'
+import { useAuthStore } from './stores/auth'
+import { useToastStore } from './stores/toast'
 
-const api = axios.create({ baseURL: '/api' })
+const api = axios.create({
+  baseURL: '/api',
+  timeout: 60000,
+})
 
 api.interceptors.request.use((config) => {
-  const token = localStorage.getItem('lumina_token')
-  if (token) config.headers.Authorization = `Bearer ${token}`
+  const auth = useAuthStore()
+  if (auth.token) {
+    config.headers.Authorization = `Bearer ${auth.token}`
+  }
   return config
 })
 
 api.interceptors.response.use(
-  (r) => r,
+  (response) => response,
   (err) => {
-    if (err.response && err.response.status === 401) {
-      localStorage.removeItem('lumina_token')
-      if (window.location.pathname !== '/login') window.location.href = '/login'
+    const auth = useAuthStore()
+    const toast = useToastStore()
+    const status = err.response?.status
+
+    if (status === 401) {
+      auth.logout()
+      if (window.location.pathname !== '/login') {
+        window.location.href = '/login'
+      }
     }
+
+    if (!err.config?.silentError) {
+      const msg =
+        err.response?.data?.detail ||
+        err.response?.data?.error ||
+        err.response?.data?.message ||
+        err.message ||
+        '请求失败'
+      toast.error(msg)
+    }
+
     return Promise.reject(err)
   },
 )

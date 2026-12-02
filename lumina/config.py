@@ -31,7 +31,7 @@ class Settings(BaseSettings):
     embedding_model: str = "bge-m3"
 
     allow_risky: Annotated[list[str], NoDecode] = []
-    max_steps: int = 8
+    max_steps: int = 12
     db_path: str = "data/lumina.db"
 
     @field_validator("allow_risky", mode="before")

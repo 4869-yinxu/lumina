@@ -25,13 +25,18 @@ class Tool:
     category: str = ""
     run_func: Callable[[dict, dict], Awaitable[dict]] | None = None
     action_name: str | None = None
+    source: str = "local"  # local / remote（SnowLuma 动作，可能失败）/ mcp（外部进程）
 
     def to_openai(self) -> dict:
+        prefix = {
+            "remote": "[远程动作，可能失败] ",
+            "mcp": "[外部MCP，可能失败] ",
+        }.get(self.source, "")
         return {
             "type": "function",
             "function": {
                 "name": self.name,
-                "description": self.description,
+                "description": prefix + self.description,
                 "parameters": self.parameters,
             },
         }
@@ -50,6 +55,7 @@ def action_to_tool(action: ActionSchema) -> Tool:
         risk=action.risk,
         category=action.category,
         action_name=action.name,
+        source="remote",
     )
 
 

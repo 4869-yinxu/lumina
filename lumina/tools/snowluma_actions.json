@@ -320,7 +320,7 @@
     {
       "name": "comment_qzone",
       "category": "空间",
-      "description": "评论一条说说（QQ 空间，支持纯文字或带图；传 images 自动上传）",
+      "description": "评论一条说说，或回复某条评论并 @ 评论者（传 comment_id+comment_uin 即为回复；再加 reply_uin+reply_name 显式 @）",
       "risk": "risky",
       "params": [
         {
@@ -332,13 +332,37 @@
         {
           "name": "content",
           "type": "string",
-          "description": "评论内容",
+          "description": "评论内容（回复时写回复正文，@ 由系统自动加）",
           "required": true
         },
         {
           "name": "target_uin",
           "type": "integer",
           "description": "说说所属 QQ 号，省略则为机器人自己",
+          "required": false
+        },
+        {
+          "name": "comment_id",
+          "type": "string",
+          "description": "要回复的一级评论 comment_id（来自 get_qzone_msg_detail 的 comments[].comment_id）",
+          "required": false
+        },
+        {
+          "name": "comment_uin",
+          "type": "integer",
+          "description": "要回复的一级评论作者 QQ 号（comments[].uin）",
+          "required": false
+        },
+        {
+          "name": "reply_uin",
+          "type": "integer",
+          "description": "要 @ 的用户 QQ 号（与 reply_name 同时提供）",
+          "required": false
+        },
+        {
+          "name": "reply_name",
+          "type": "string",
+          "description": "要 @ 的用户昵称（与 reply_uin 同时提供）",
           "required": false
         },
         {
@@ -1951,6 +1975,38 @@
           "name": "num",
           "type": "integer",
           "description": "本页数量",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "get_qzone_msg_detail",
+      "category": "空间",
+      "description": "获取一条说说的详情与评论（每条评论含 comment_id/uin/name/content；comment_id 用于回复该评论）",
+      "risk": "safe",
+      "params": [
+        {
+          "name": "tid",
+          "type": "string",
+          "description": "说说 tid（来自 get_qzone_msg_list / send_qzone_msg）",
+          "required": true
+        },
+        {
+          "name": "target_uin",
+          "type": "integer",
+          "description": "说说所属 QQ 号，省略则取机器人自己",
+          "required": false
+        },
+        {
+          "name": "pos",
+          "type": "integer",
+          "description": "一级评论起始偏移",
+          "required": false
+        },
+        {
+          "name": "num",
+          "type": "integer",
+          "description": "请求的一级评论数量",
           "required": false
         }
       ]

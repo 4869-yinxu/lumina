@@ -40,6 +40,8 @@ class ToolRouter:
             "记住/回忆/记一下→kb_add、kb_query；权限/授权→grant_permission、revoke_permission、list_permissions、set_risky_permission；"
             "人设→list_personas、set_persona、create_persona；改群行为→set_group_config；"
             "查天气/搜索/最新信息→web_search；换头像→set_qq_avatar；换群名→set_group_name；"
+            "分享说说/转发空间动态到群→get_qzone_feeds、send_group_msg；"
+            "评论说说/回复说说→get_qzone_msg_list、comment_qzone；"
             "群文件→get_group_files_by_folder、upload_group_file；踢人禁言→set_group_kick、set_group_ban。"
         )
         user = f"工具列表：\n{catalog}\n\n用户消息：{query}\n\n请选出最相关的 {k} 个工具。"

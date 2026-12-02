@@ -77,4 +77,4 @@ lumina/
 
 ## License
 
-MIT
+[PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0) —— 源码可见，个人/非商业使用免费，商业使用需另行授权。

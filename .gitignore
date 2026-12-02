@@ -10,3 +10,5 @@ dist/
 build/
 *.egg-info/
 node_modules/
+# SnowLuma 补丁的本地临时产物（打包 JS + 原文件备份 + patch 脚本）
+snowluma-patch/

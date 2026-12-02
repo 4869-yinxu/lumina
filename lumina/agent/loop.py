@@ -13,7 +13,7 @@ from lumina.llm.base import ChatMessage, LLMProvider
 from lumina.memory.store import MemoryStore
 from lumina.onebot.client import OneBotClient
 from lumina.onebot.events import MessageEvent
-from lumina.tools.registry import ToolRegistry
+from lumina.tools.registry import Tool, ToolRegistry
 
 SYSTEM_PROMPT = (
     "你是这个 QQ 群里的 AI 助手，也是群友的好朋友。说话要像真人网友，别像客服机器人、别像写小作文。\n"
@@ -27,6 +27,8 @@ SYSTEM_PROMPT = (
     "task 参数写清要执行的任务内容。严禁只口头答应「已设定」却不真正调用工具。\n"
     "【任务管理】用户要「改/删除/列出提醒任务」时，用 update_reminder / cancel_reminder / list_reminders。\n"
     "【知识库】用户说「记住/记一下/存一下」+ 内容用 kb_add；回忆之前的事用 kb_query。\n"
+    "【分享说说】用户要求「把说说/空间动态分享到本群/转发说说/把那条说说发群里」时，用 get_qzone_feeds 拿到说说内容，再用 send_group_msg 把内容发到本群；没有现成的转发接口，别自己编造链接或甩无关链接。\n"
+    "【评论说说】用户要求「评论说说/回复说说」时，先 get_qzone_msg_list 拿说说 tid，再用 comment_qzone(tid=..., content=评论内容) 评论。\n"
     "【配置】用户要求改本群行为（如「此群只有@我才回复」）时用 set_group_config。\n"
     "【人设】用户要求「设人设/换人设/这个人设」时，用 list_personas / set_persona / create_persona 工具。\n"
     "【权限】最高权限者说「给XX升vip/svip」「取消XX的权限」「查权限」时，用 grant_permission / revoke_permission / list_permissions 工具；"
@@ -77,6 +79,7 @@ ALWAYS_ON = {
     "kb_delete",
     "web_search",
     "search_tools",
+    "run_batch",
 }
 
 
@@ -109,6 +112,7 @@ class Agent:
         self.meme_store = meme_store
         self.profile_store = profile_store
         self._group_names: dict[int, str] = {}
+        self._in_batch = False
 
     def _system(self, context_note: str, group_id, user_id, skill_prompts=None, task_note="") -> str:
         parts = []
@@ -196,11 +200,13 @@ class Agent:
         messages: list[ChatMessage],
         context: dict,
         disclosed: set | None = None,
+        max_steps: int | None = None,
     ) -> str:
         level = context.get("level", "developer")
         disclosed = set(disclosed) if disclosed is not None else set(ALWAYS_ON)
         tools = self.registry.openai_tools_for(disclosed, level)
-        for _ in range(self.settings.max_steps):
+        steps = max_steps if max_steps is not None else self.settings.max_steps
+        for _ in range(steps):
             resp = await self.provider.complete(messages, tools)
             msg = resp.message
             if not msg.tool_calls:
@@ -378,3 +384,73 @@ class Agent:
             ChatMessage(role="user", content=task_prompt),
         ]
         return await self._run_loop(messages, context or {}, await self._retrieve_tools(task_prompt))
+
+    async def run_batch(self, items: list[str], instruction: str, context: dict) -> dict:
+        """对 items 逐个执行 instruction，每个 item 用独立的循环步数预算。
+
+        解决「扁平 ReAct 循环 + 全局 max_steps 扛不住长链批量任务」的问题：
+        批量任务被拆成 item 级的子任务，每个子任务独立跑一轮，互不抢步数。
+        """
+        if self._in_batch:
+            return {"error": "批量任务内不能再嵌套批量任务，请直接逐项处理"}
+        if not items:
+            return {"error": "items 为空"}
+        self._in_batch = True
+        results = []
+        total = len(items)
+        try:
+            for i, item in enumerate(items):
+                now = datetime.now(ZoneInfo(self.settings.timezone)).strftime("%Y-%m-%d %H:%M:%S")
+                note = (
+                    f"当前时间：{now}。你正在批量执行一个长任务（第 {i+1}/{total} 项）。"
+                    f"请只处理当前这一项，不要试图一次性处理全部，处理完简要汇报这一项的结果。"
+                )
+                system = self._system(note, context.get("group_id"), context.get("user_id"))
+                messages = [
+                    ChatMessage(role="system", content=system),
+                    ChatMessage(
+                        role="user",
+                        content=f"{instruction}\n\n当前要处理的项：{item}",
+                    ),
+                ]
+                result = await self._run_loop(
+                    messages,
+                    context,
+                    await self._retrieve_tools(instruction),
+                    max_steps=6,
+                )
+                results.append({"item": item, "result": result})
+        finally:
+            self._in_batch = False
+        return {"done": len(results), "total": total, "results": results}
+
+
+def run_batch_tool(agent) -> Tool:
+    async def run(arguments: dict, context: dict | None = None) -> dict:
+        items = [str(x) for x in (arguments.get("items") or [])]
+        instruction = (arguments.get("instruction") or "").strip()
+        if not items or not instruction:
+            return {"error": "需要 items（列表）和 instruction（对每一项做什么）"}
+        if len(items) > 50:
+            return {"error": "items 太多（>50），请缩小范围分批"}
+        return await agent.run_batch(items, instruction, context or {})
+
+    return Tool(
+        name="run_batch",
+        description=(
+            "批量执行：对 items 里的每一项，独立执行 instruction。"
+            "用于「对多个对象重复做同一件事」的场景（如给 8 个好友逐个读空间、点赞），"
+            "避免一次性长任务撞上步数上限。每个 item 有独立的执行预算，互不干扰。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "items": {"type": "array", "items": {"type": "string"}, "description": "要处理的项列表，如 QQ 号列表"},
+                "instruction": {"type": "string", "description": "对每一项要做什么，如「读TA的空间说说并点赞」"},
+            },
+            "required": ["items", "instruction"],
+        },
+        risk="admin",
+        category="执行",
+        run_func=run,
+    )

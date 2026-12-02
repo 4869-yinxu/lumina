@@ -72,6 +72,9 @@ class ReminderScheduler:
         self.scheduler.add_jobstore(
             SQLAlchemyJobStore(url=f"sqlite:///{db_path}"), "default"
         )
+
+    def start(self) -> None:
+        # 在插件加载之后调用：持久化 job 反序列化时需要能 import 插件模块。
         self.scheduler.start()
 
     async def schedule(self, arguments: dict, context: dict | None = None) -> dict:

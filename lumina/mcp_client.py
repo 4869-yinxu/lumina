@@ -106,4 +106,5 @@ def mcp_tool_to_agent_tool(client: McpClient, t, risk: str = "safe") -> Tool:
         risk=risk,
         category=f"MCP:{client.name}",
         run_func=run,
+        source="mcp",
     )

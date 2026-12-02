@@ -7,7 +7,7 @@ from pathlib import Path
 
 import uvicorn
 
-from lumina.agent.loop import Agent
+from lumina.agent.loop import Agent, run_batch_tool
 from lumina.agent.knowledge import (
     KnowledgeBase,
     kb_add_tool,
@@ -51,7 +51,7 @@ from lumina.agent.memes import (
     list_memes_tool,
 )
 from lumina.agent.profile import UserProfileStore
-from lumina.agent.qzone import post_qzone_tool
+from lumina.agent.stats import StatsStore
 from lumina.agent.tool_retriever import ToolRetriever
 from lumina.agent.reminders import (
     ReminderScheduler,
@@ -130,6 +130,8 @@ async def main() -> None:
         pid = persona_store._resolve_id("大肥鱼")
         if not pid:
             pid = persona_store.create("大肥鱼", WHALE_PERSONA)["id"]
+        else:
+            persona_store.update(pid, "大肥鱼", WHALE_PERSONA)
         persona_store.bind(pid, "global", None)
         logger.info("seeded default persona 大肥鱼")
     registry.add(list_personas_tool(persona_store))
@@ -145,6 +147,14 @@ async def main() -> None:
     registry.add(set_risky_permission_tool(registry, allowlist_path))
 
     skill_store = SkillStore(str(data_dir / "skills.json"))
+    if not any(s.get("name") == "发说说" for s in skill_store.list_skills()):
+        skill_store.create(
+            "发说说",
+            "发条说说,发个朋友圈,发空间,发说说,写说说",
+            "用大肥鱼的口吻，调用 send_qzone_msg 发一条俏皮、简短（一两句）、带梗的 QQ 空间说说。"
+            "主题从用户消息里提取；用户没给主题就自己挑一个应景的话题。",
+        )
+        logger.info("seeded skill 发说说")
     registry.add(list_skills_tool(skill_store))
     registry.add(create_skill_tool(skill_store))
     registry.add(delete_skill_tool(skill_store))
@@ -161,7 +171,7 @@ async def main() -> None:
     registry.add(delete_meme_tool(meme_store))
 
     profile_store = UserProfileStore(str(data_dir / "profiles.json"))
-    registry.add(post_qzone_tool(provider, meme_store, client))
+    stats_store = StatsStore(str(data_dir / "stats.json"))
 
     kb = KnowledgeBase(str(data_dir / "knowledge.db"))
     registry.add(kb_add_tool(kb))
@@ -193,9 +203,23 @@ async def main() -> None:
         except Exception as e:  # noqa: BLE001
             logger.warning("MCP %s start failed: %s", scfg.get("name"), e)
 
-    # plugins：加载 plugins/ 目录
-    plugin_manager = PluginManager(str(data_dir / "plugins"))
-    plugin_manager.load(registry)
+    # plugins：内置插件（随项目分发的 plugins/）+ 用户插件（data/plugins）
+    builtin_plugins_dir = Path(__file__).parent.parent / "plugins"
+    plugin_manager = PluginManager([str(builtin_plugins_dir), str(data_dir / "plugins")])
+    plugin_manager.load(
+        registry,
+        context={
+            "client": client,
+            "provider": provider,
+            "scheduler": scheduler,
+            "meme_store": meme_store,
+            "stats": stats_store,
+            "data_dir": str(data_dir),
+        },
+    )
+
+    # 调度器在插件加载之后再启动：持久化的定时任务反序列化时需要能 import 插件模块。
+    scheduler.start()
 
     # resolve bot self_id
     bot_id = 0
@@ -225,6 +249,7 @@ async def main() -> None:
         meme_store=meme_store, profile_store=profile_store,
     )
     _set_agent(agent)
+    registry.add(run_batch_tool(agent))
 
     logger.info(
         "lumina started, reverse WS listening on %s:%s",
@@ -245,6 +270,7 @@ async def main() -> None:
                 and not is_mentioned(event, bot_id)
             ):
                 return
+        stats_store.bump("messages")
         try:
             reply = await agent.handle_message(event)
             if event.message_type == "group":

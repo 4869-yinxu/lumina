@@ -33,7 +33,7 @@
 ### 部署
 
 ```bash
-git clone https://github.com/<你的用户名>/lumina.git
+git clone https://github.com/4869-yinxu/lumina.git
 cd lumina
 
 # 1. 配置环境变量（真实密钥，已 gitignore，不会提交）

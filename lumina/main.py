@@ -51,8 +51,9 @@ from lumina.agent.memes import (
     list_memes_tool,
 )
 from lumina.agent.profile import UserProfileStore
-from lumina.agent.rvc_svc import RvcSvcManager
 from lumina.agent.stats import StatsStore
+from lumina.agent.voice_tts import VoiceTtsManager
+from lumina.agent.wechat_bridge import WeChatBridgeManager
 from lumina.agent.tool_retriever import ToolRetriever
 from lumina.agent.reminders import (
     ReminderScheduler,
@@ -220,7 +221,10 @@ async def main() -> None:
         except Exception as e:  # noqa: BLE001
             logger.warning("MCP %s start failed: %s", scfg.get("name"), e)
 
-    rvc_svc = RvcSvcManager(data_dir)
+    voice_tts = VoiceTtsManager(data_dir)
+    wechat_bridge = WeChatBridgeManager(
+        data_dir, settings.wechat_gateway_url, settings.wechat_bridge_token
+    )
 
     # plugins：内置插件（随项目分发的 plugins/）+ 用户插件（data/plugins）
     builtin_plugins_dir = Path(__file__).parent.parent / "plugins"
@@ -234,7 +238,9 @@ async def main() -> None:
             "meme_store": meme_store,
             "stats": stats_store,
             "data_dir": str(data_dir),
-            "rvc_svc": rvc_svc,
+            "voice_tts": voice_tts,
+            "wechat_bridge": wechat_bridge,
+            "permission_store": permission_store,
         },
     )
 
@@ -327,7 +333,8 @@ async def main() -> None:
     state.group_config = group_config
     state.stats = stats_store
     state.client = client
-    state.rvc = rvc_svc
+    state.tts = voice_tts
+    state.wechat = wechat_bridge
     state.data_dir = data_dir
     state.mcp_clients = mcp_clients
     state.mcp_config_path = Path(settings.mcp_config)

@@ -10,7 +10,7 @@ from lumina.llm.base import ChatMessage, ChatResponse, LLMProvider, ToolCall
 class OpenAICompatProvider(LLMProvider):
     def __init__(self, api_key: str, base_url: str, model: str):
         self._model = model
-        self._client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+        self._client = AsyncOpenAI(api_key=api_key or "local", base_url=base_url)
 
     def _to_openai(self, m: ChatMessage) -> dict:
         msg: dict = {"role": m.role, "content": m.content}

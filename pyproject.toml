@@ -21,8 +21,10 @@ dependencies = [
     "apscheduler>=3.10",
     "sqlalchemy>=2.0",
     "mcp>=1.0",
+    "mineru-open-mcp>=1.0",
     "tzdata>=2024.1",
     "gradio_client>=1.0",
+    "sherpa-onnx>=1.10.0",
 ]
 
 [project.optional-dependencies]

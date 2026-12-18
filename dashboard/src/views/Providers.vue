@@ -54,10 +54,10 @@
             </div>
             <v-chip
               size="x-small"
-              :color="p.has_api_key ? 'success' : 'warning'"
+              :color="p.has_api_key ? 'success' : (/host\.docker\.internal|127\.0\.0\.1|localhost|11434/.test(p.base_url || '') ? 'info' : 'warning')"
               variant="tonal"
             >
-              {{ p.has_api_key ? '已配置密钥' : '未配置密钥' }}
+              {{ p.has_api_key ? '已配置密钥' : (/host\.docker\.internal|127\.0\.0\.1|localhost|11434/.test(p.base_url || '') ? '本地免密' : '未配置密钥') }}
             </v-chip>
           </v-card-title>
 

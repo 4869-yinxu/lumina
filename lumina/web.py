@@ -69,7 +69,8 @@ class AppState:
         self.group_config = None
         self.stats = None
         self.client = None
-        self.rvc = None
+        self.tts = None
+        self.wechat = None
         self.data_dir = None
 
 
@@ -248,11 +249,38 @@ async def test_provider(pid: str):
     if not target:
         return JSONResponse({"ok": False, "error": f"供应商 {pid} 不存在"}, status_code=404)
     t0 = time.time()
+    api_key = _resolve(target.get("api_key", ""))
+    base_url = _resolve(target.get("base_url", ""))
+    model = _resolve(target.get("model", ""))
+    ptype = (target.get("type") or "chat").lower()
     try:
+        if ptype == "embedding":
+            clean_base = base_url.rstrip("/")
+            if clean_base and not clean_base.endswith("/v1") and "11434" in clean_base:
+                import httpx
+
+                async with httpx.AsyncClient(timeout=15.0) as hc:
+                    r = await hc.post(
+                        f"{clean_base}/api/embed",
+                        json={"model": model, "input": "ping"},
+                    )
+                    r.raise_for_status()
+                    data = r.json() or {}
+                    embs = data.get("embeddings") or ([data["embedding"]] if "embedding" in data else [])
+                    dims = len(embs[0]) if embs else 0
+            else:
+                from openai import AsyncOpenAI
+
+                emb_client = AsyncOpenAI(api_key=api_key or "local", base_url=base_url)
+                er = await emb_client.embeddings.create(model=model, input="ping")
+                dims = len(er.data[0].embedding) if er.data else 0
+            latency_ms = int((time.time() - t0) * 1000)
+            return {"ok": True, "latency_ms": latency_ms, "dims": dims}
+
         client = OpenAICompatProvider(
-            api_key=_resolve(target.get("api_key", "")),
-            base_url=_resolve(target.get("base_url", "")),
-            model=_resolve(target.get("model", "")),
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
         )
         resp = await client.complete([ChatMessage(role="user", content="ping")], [], max_tokens=16)
         latency_ms = int((time.time() - t0) * 1000)
@@ -985,103 +1013,120 @@ async def config_update(req: Request):
     return {"ok": True, "persisted": True}
 
 
-# ------------------------------------------------------------------ rvc / svc
-@app.get("/api/rvc/config")
-async def rvc_config_get():
-    if not state.rvc:
-        return JSONResponse({"error": "rvc_svc not ready"}, status_code=503)
-    return state.rvc.get_config()
+# ------------------------------------------------------------------ voice tts
+@app.get("/api/tts/health")
+async def tts_health():
+    if not state.tts:
+        return JSONResponse({"error": "voice_tts not ready"}, status_code=503)
+    return await state.tts.check_health()
 
 
-@app.put("/api/rvc/config")
-async def rvc_config_put(req: Request):
-    if not state.rvc:
-        return JSONResponse({"error": "rvc_svc not ready"}, status_code=503)
+@app.get("/api/tts/config")
+async def tts_config_get():
+    if not state.tts:
+        return JSONResponse({"error": "voice_tts not ready"}, status_code=503)
+    return state.tts.get_config()
+
+
+@app.put("/api/tts/config")
+async def tts_config_put(req: Request):
+    if not state.tts:
+        return JSONResponse({"error": "voice_tts not ready"}, status_code=503)
     body = await req.json()
-    return state.rvc.update_config(body)
+    return state.tts.update_config(body)
 
 
-@app.get("/api/rvc/health")
-async def rvc_health():
-    if not state.rvc:
-        return JSONResponse({"error": "rvc_svc not ready"}, status_code=503)
-    rvc_res, svc_res = await asyncio.gather(
-        state.rvc.check_backend("rvc"),
-        state.rvc.check_backend("svc"),
-    )
-    return {"rvc": rvc_res, "svc": svc_res}
-
-
-@app.get("/api/rvc/search")
-async def rvc_search(keyword: str = "", limit: int = 10):
-    if not state.rvc:
-        return JSONResponse({"error": "rvc_svc not ready"}, status_code=503)
+@app.post("/api/tts/test")
+async def tts_test(req: Request):
+    if not state.tts:
+        return JSONResponse({"error": "voice_tts not ready"}, status_code=503)
+    body = await req.json()
+    text = (body.get("text") or "").strip()
+    mode = (body.get("mode") or "talk").strip()
+    voice = (body.get("voice") or "").strip()
     try:
-        songs = await state.rvc.search_songs(keyword, limit=limit)
-        return {"songs": songs}
+        import base64
+
+        wav = await state.tts.synthesize(text, mode=mode, voice=voice)
+        return {"ok": True, "bytes": len(wav), "audio_base64": base64.b64encode(wav).decode("ascii")}
     except Exception as e:  # noqa: BLE001
-        return JSONResponse({"error": f"搜歌失败: {e}"}, status_code=502)
+        return JSONResponse({"error": str(e)}, status_code=502)
 
 
-@app.post("/api/rvc/models/refresh")
-async def rvc_refresh_models(req: Request):
-    if not state.rvc:
-        return JSONResponse({"error": "rvc_svc not ready"}, status_code=503)
+# ------------------------------------------------------------------ wechat qa
+@app.get("/api/wechat/health")
+async def wechat_health():
+    if not state.wechat:
+        return JSONResponse({"error": "wechat_bridge not ready"}, status_code=503)
+    health = await state.wechat.check_health()
+    return {**health, "bridge": state.wechat.public_local_config()}
+
+
+@app.get("/api/wechat/config")
+async def wechat_config_get():
+    if not state.wechat:
+        return JSONResponse({"error": "wechat_bridge not ready"}, status_code=503)
+    gw_cfg = await state.wechat.get_gateway_config()
+    return {
+        "bridge": state.wechat.public_local_config(),
+        "gateway": gw_cfg if "error" not in gw_cfg else {},
+        "gateway_error": gw_cfg.get("error", ""),
+    }
+
+
+@app.put("/api/wechat/config")
+async def wechat_config_put(req: Request):
+    if not state.wechat:
+        return JSONResponse({"error": "wechat_bridge not ready"}, status_code=503)
     body = await req.json()
-    api_type = body.get("api_type", "rvc")
-    try:
-        models = await state.rvc.refresh_models(api_type)
-        return {"ok": True, "api_type": api_type, "models": models}
-    except Exception as e:  # noqa: BLE001
-        return JSONResponse({"error": f"刷新 {api_type.upper()} 模型失败: {e}"}, status_code=502)
+    bridge_patch = body.get("bridge") or {}
+    if bridge_patch:
+        state.wechat.update_local_config(bridge_patch)
+    gw_patch = body.get("gateway") or {}
+    gw_res = await state.wechat.update_gateway_config(gw_patch) if gw_patch else {}
+    if state.permission:
+        state.permission.record_audit("web-admin", "wechat_config", "gateway", f"keys={list(gw_patch.keys())}")
+    return {
+        "ok": "error" not in gw_res,
+        "bridge": state.wechat.public_local_config(),
+        "gateway": gw_res,
+    }
 
 
-@app.post("/api/rvc/cover")
-async def rvc_start_cover(req: Request):
-    if not state.rvc:
-        return JSONResponse({"error": "rvc_svc not ready"}, status_code=503)
+@app.post("/api/wechat/qa")
+async def wechat_qa_run(req: Request):
+    if not state.wechat:
+        return JSONResponse({"error": "wechat_bridge not ready"}, status_code=503)
     body = await req.json()
-    song_id = body.get("song_id")
-    model_name = (body.get("model_name") or "").strip()
-    if not song_id or not model_name:
-        return JSONResponse({"error": "请选择歌曲和音色模型"}, status_code=400)
-    task = state.rvc.start_cover_task(
-        song_id=song_id,
-        song_name=body.get("song_name", str(song_id)),
-        model_name=model_name,
-        api_type=body.get("api_type", "rvc"),
-        key_shift=body.get("key_shift", 0),
-        vocal_vol=body.get("vocal_vol", 0),
-        inst_vol=body.get("inst_vol", 0),
-    )
-    return {"ok": True, "task": task}
-
-
-@app.get("/api/rvc/tasks")
-async def rvc_tasks():
-    if not state.rvc:
-        return {"tasks": []}
-    return {"tasks": state.rvc.list_tasks()}
-
-
-@app.delete("/api/rvc/tasks/{task_id}")
-async def rvc_delete_task(task_id: str):
-    if not state.rvc:
-        return JSONResponse({"error": "rvc_svc not ready"}, status_code=503)
-    return state.rvc.delete_task(task_id)
-
-
-@app.get("/api/rvc/audio/{filename}")
-async def rvc_audio(filename: str):
-    if not state.rvc:
-        return JSONResponse({"error": "rvc_svc not ready"}, status_code=503)
-    safe_name = Path(filename).name
-    if safe_name != filename:
-        return JSONResponse({"error": "invalid filename"}, status_code=400)
-    target = (state.rvc.output_dir / safe_name).resolve()
-    if not target.is_file() or target.parent != state.rvc.output_dir.resolve():
-        return JSONResponse({"error": "audio not found"}, status_code=404)
-    return FileResponse(target)
+    mode = body.get("mode", "summarize")
+    target = body.get("target", "")
+    if state.permission:
+        state.permission.record_audit("web-admin", f"wechat_{mode}", str(target or body.get("keyword", "")), "scope=web")
+    if mode == "find":
+        res = await state.wechat.find_chats(target, limit=int(body.get("limit", 15)))
+    elif mode == "search":
+        res = await state.wechat.search_messages(
+            keyword=body.get("keyword", ""),
+            target=target,
+            time_range=body.get("time_range", ""),
+            context_size=int(body.get("context_size", 3)),
+        )
+    elif mode == "media":
+        res = await state.wechat.parse_media(
+            message_id=body.get("message_id"),
+            file_path=body.get("file_path", ""),
+            url=body.get("url", ""),
+            kind=body.get("kind", "auto"),
+        )
+    else:
+        res = await state.wechat.summarize_chat(
+            target=target,
+            time_range=body.get("time_range", "today"),
+            focus_query=body.get("focus_query", ""),
+        )
+    if "error" in res:
+        return JSONResponse(res, status_code=502)
+    return res
 
 
 # ----------------------------------------------------------------- static SPA

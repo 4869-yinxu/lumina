@@ -9,7 +9,6 @@ from lumina.agent.knowledge import KnowledgeBase
 from lumina.agent.permissions import PermissionStore
 from lumina.agent.persona import PersonaStore
 from lumina.agent.plugins import PluginManager
-from lumina.agent.rvc_svc import RvcSvcManager
 from lumina.agent.skills import SkillStore
 from lumina.agent.stats import StatsStore
 from lumina.config import Settings
@@ -63,7 +62,6 @@ def web_env(tmp_path):
     state.group_config = GroupConfig(str(tmp_path / "group_config.json"))
     state.stats = StatsStore(str(tmp_path / "stats.json"))
     state.stats.bump("messages")
-    state.rvc = RvcSvcManager(tmp_path)
     state.data_dir = tmp_path
 
     yield tmp_path
@@ -218,93 +216,3 @@ async def test_web_api_flow(web_env):
         await client.delete("/api/logs", headers=headers)
         r = await client.get("/api/logs", headers=headers)
         assert r.json()["logs"] == []
-
-
-@pytest.mark.asyncio
-async def test_rvc_svc_web_and_plugin(web_env, monkeypatch, tmp_path):
-    # Verify plugin loads and registers tools cleanly
-    pm = PluginManager(["/Users/a4869/project/ai-bot/lumina/plugins"])
-    pm.load(state.registry, context={"rvc_svc": state.rvc, "data_dir": str(tmp_path)})
-    tool_names = {t.name for t in state.registry.all_tools()}
-    assert {"search_song", "list_rvc_svc_models", "sing_cover_song"} <= tool_names
-
-    # Mock Gradio prediction & NetEase search for deterministic testing
-    fake_wav = tmp_path / "sample.wav"
-    fake_wav.write_bytes(b"RIFFdemo")
-
-    async def fake_predict(base_url, *args, timeout=300, **kwargs):
-        if kwargs.get("api_name") == "/show_model":
-            return ["whale_v1.pth", "demo_v2.pth"]
-        if kwargs.get("api_name") == "/convert":
-            return str(fake_wav)
-        raise AssertionError(f"unexpected api_name: {kwargs}")
-
-    async def fake_search(keyword, limit=10):
-        return [{"id": 1901371647, "name": keyword, "artists": "Eason", "duration": 256000}]
-
-    monkeypatch.setattr(state.rvc, "_predict", fake_predict)
-    monkeypatch.setattr(state.rvc, "search_songs", fake_search)
-
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        r = await client.post("/api/login", json={"password": "secret"})
-        token = r.json()["token"]
-        headers = {"Authorization": f"Bearer {token}"}
-
-        # Config update
-        r = await client.put(
-            "/api/rvc/config",
-            headers=headers,
-            json={"rvc_base_url": "http://127.0.0.1:7860", "inference_timeout": 180},
-        )
-        assert r.status_code == 200
-        assert r.json()["rvc_base_url"] == "http://127.0.0.1:7860/"
-
-        # Health check
-        r = await client.get("/api/rvc/health", headers=headers)
-        assert r.status_code == 200
-        assert "rvc" in r.json() and "svc" in r.json()
-
-        # Search songs
-        r = await client.get("/api/rvc/search", headers=headers, params={"keyword": "孤勇者"})
-        assert r.status_code == 200
-        assert r.json()["songs"][0]["id"] == 1901371647
-
-        # Refresh models
-        r = await client.post("/api/rvc/models/refresh", headers=headers, json={"api_type": "rvc"})
-        assert r.status_code == 200
-        assert [m["name"] for m in r.json()["models"]] == ["whale_v1.pth", "demo_v2.pth"]
-
-        # Start cover task and wait briefly for background coroutine
-        r = await client.post(
-            "/api/rvc/cover",
-            headers=headers,
-            json={
-                "song_id": 1901371647,
-                "song_name": "孤勇者",
-                "model_name": "whale_v1.pth",
-                "api_type": "rvc",
-                "key_shift": 2,
-            },
-        )
-        assert r.status_code == 200
-        task_id = r.json()["task"]["id"]
-
-        import asyncio
-        await asyncio.sleep(0.1)
-
-        r = await client.get("/api/rvc/tasks", headers=headers)
-        tasks = r.json()["tasks"]
-        assert tasks[0]["id"] == task_id
-        assert tasks[0]["status"] == "done"
-        audio_file = tasks[0]["audio_file"]
-
-        # Audio download via query token (used by <audio> element)
-        r = await client.get(f"/api/rvc/audio/{audio_file}", params={"token": token})
-        assert r.status_code == 200
-        assert r.content == b"RIFFdemo"
-
-        # Delete task cleans up file
-        r = await client.delete(f"/api/rvc/tasks/{task_id}", headers=headers)
-        assert r.status_code == 200
-        assert not (state.rvc.output_dir / audio_file).exists()

@@ -247,14 +247,24 @@
               <v-divider />
               <v-card-actions>
                 <v-btn
-                  v-if="p.name === 'rvc_svc'"
+                  v-if="p.name === 'voice_tts'"
                   color="primary"
                   variant="flat"
                   size="small"
-                  prepend-icon="mdi-microphone-variant"
-                  @click="rvcDialog = true"
+                  prepend-icon="mdi-account-voice"
+                  @click="ttsDialog = true"
                 >
-                  翻唱工作台 / 配置
+                  专属音色 / 试听
+                </v-btn>
+                <v-btn
+                  v-if="p.name === 'wechat_chatlog'"
+                  color="success"
+                  variant="flat"
+                  size="small"
+                  prepend-icon="mdi-wechat"
+                  @click="wechatDialog = true"
+                >
+                  微信问答控制台 / 配置
                 </v-btn>
                 <v-spacer />
                 <v-btn
@@ -333,9 +343,14 @@
       </v-card>
     </v-dialog>
 
-    <!-- RVC/SVC Plugin Console Dialog -->
-    <v-dialog v-model="rvcDialog" max-width="1120" scrollable>
-      <RvcPluginPanel @close="rvcDialog = false" />
+    <!-- Voice TTS Plugin Console Dialog -->
+    <v-dialog v-model="ttsDialog" max-width="1020" scrollable>
+      <VoiceTtsPanel @close="ttsDialog = false" />
+    </v-dialog>
+
+    <!-- WeChat Chatlog Plugin Console Dialog -->
+    <v-dialog v-model="wechatDialog" max-width="1120" scrollable>
+      <WechatPluginPanel @close="wechatDialog = false" />
     </v-dialog>
 
     <ConfirmDialog ref="confirmRef" />
@@ -347,7 +362,8 @@ import { computed, onMounted, ref } from 'vue'
 import api from '../api'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import PageHeader from '../components/PageHeader.vue'
-import RvcPluginPanel from '../components/RvcPluginPanel.vue'
+import VoiceTtsPanel from '../components/VoiceTtsPanel.vue'
+import WechatPluginPanel from '../components/WechatPluginPanel.vue'
 import { useAppStore } from '../stores/app'
 import { useToastStore } from '../stores/toast'
 import { parseEnvText } from '../utils/format'
@@ -364,7 +380,8 @@ const addingSkill = ref(false)
 const savingSkill = ref(false)
 const skillQuery = ref('')
 const skillDialog = ref(false)
-const rvcDialog = ref(false)
+const ttsDialog = ref(false)
+const wechatDialog = ref(false)
 
 const mcpServers = ref([])
 const skills = ref([])

@@ -29,10 +29,12 @@ class Settings(BaseSettings):
     timezone: str = "Asia/Shanghai"
     ollama_url: str = "http://host.docker.internal:11434"
     embedding_model: str = "bge-m3"
+    wechat_gateway_url: str = "http://host.docker.internal:8788"
+    wechat_bridge_token: str = ""
 
     allow_risky: Annotated[list[str], NoDecode] = []
     default_developers: Annotated[list[str], NoDecode] = []
-    max_steps: int = 12
+    max_steps: int = 8
     db_path: str = "data/lumina.db"
 
     @field_validator("allow_risky", "default_developers", mode="before")

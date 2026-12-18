@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import os
@@ -43,14 +44,15 @@ class McpClient:
         self.session = await self._stack.enter_async_context(
             ClientSession(read, write)
         )
-        await self.session.initialize()
+        # 超时保护：MCP server 挂起不能阻塞 lumina 启动
+        await asyncio.wait_for(self.session.initialize(), timeout=30.0)
 
     async def close(self) -> None:
         if self._stack:
             await self._stack.aclose()
 
     async def list_tools(self):
-        result = await self.session.list_tools()
+        result = await asyncio.wait_for(self.session.list_tools(), timeout=30.0)
         return result.tools
 
     async def call_tool(self, name: str, arguments: dict) -> Any:

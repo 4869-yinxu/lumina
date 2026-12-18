@@ -27,7 +27,7 @@ class UserProfileStore:
     def get_facts(self, user_id) -> list[str]:
         return list(self.data.get(str(user_id), {}).get("facts", []))
 
-    def bump(self, user_id, n: int = 5) -> bool:
+    def bump(self, user_id, n: int = 20) -> bool:
         """消息计数 +1，达到每 n 条返回 True（触发画像抽取）。"""
         uid = str(user_id)
         entry = self.data.setdefault(uid, {"facts": [], "count": 0})

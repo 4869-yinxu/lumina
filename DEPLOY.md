@@ -10,9 +10,9 @@
 1. 确认 `snowluma` 容器在运行，且与 lumina 同处一个 docker 网络（复用 `astrbot_botnet`）。
 2. 复制环境变量：`cp .env.example .env` 并填入：
    - `LUMINA_DEEPSEEK_API_KEY`：DeepSeek key。
-   - `LUMINA_SNOWLUMA_HTTP_TOKEN`：SnowLuma OneBot HTTP 的 access token（在 `onebot_3837425549.json` 的 `httpServers[].accessToken`）。
-3. 停掉旧 AstrBot：`docker stop astrbot && docker rm astrbot`。
-4. 修改 SnowLuma 的 OneBot 配置（`onebot_3837425549.json` 的 `networks.wsClients`）：
+   - `LUMINA_SNOWLUMA_HTTP_TOKEN`：SnowLuma OneBot HTTP 的 access token（在 `onebot_<BotQQ>.json` 的 `httpServers[].accessToken`）。
+3. 停掉旧 AstrBot（如之前部署过）：`docker stop astrbot && docker rm astrbot`。
+4. 修改 SnowLuma 的 OneBot 配置（`onebot_<BotQQ>.json` 的 `networks.wsClients`）：
    把 `name == "AstrBot"` 那条的 `url` 改成 `ws://lumina:8080/ws`。
 5. 启动 lumina：`docker compose up -d --build`。
 6. 重启 SnowLuma 使其加载新配置（QQ 登录态会保留，一般无需重新扫码）。

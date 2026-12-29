@@ -48,3 +48,110 @@ def test_from_config_empty_falls_back_to_env():
     )
     assert "deepseek" in m.providers
     assert m.default == "deepseek"
+
+
+class CountingFailProvider(LLMProvider):
+    def __init__(self, provider_type="chat"):
+        self.calls = 0
+        self.provider_type = provider_type
+
+    async def complete(self, messages, tools, max_tokens=2048):
+        self.calls += 1
+        raise RuntimeError("503 Service Unavailable")
+
+
+class CountingOkProvider(LLMProvider):
+    def __init__(self, tag, provider_type="chat"):
+        self.tag = tag
+        self.calls = 0
+        self.provider_type = provider_type
+
+    async def complete(self, messages, tools, max_tokens=2048):
+        self.calls += 1
+        return ChatResponse(ChatMessage("assistant", f"from {self.tag}"), "stop")
+
+
+@pytest.mark.asyncio
+async def test_cooldown_skips_failed_primary_and_never_calls_unlisted_provider():
+    ag = CountingFailProvider()
+    glm = CountingOkProvider("glm")
+    expensive = CountingOkProvider("expensive")
+    m = ProviderManager(
+        {"antigravity": ag, "glm": glm, "expensive": expensive},
+        default="glm",
+        fallback=[],
+        cooldown_seconds=60.0,
+    )
+    r1 = await m.complete(
+        [ChatMessage("user", "hi")],
+        [],
+        preferred="antigravity",
+        fallback_override=["glm"],
+    )
+    assert r1.message.content == "from glm"
+    assert ag.calls == 1
+    assert glm.calls == 1
+    assert expensive.calls == 0
+
+    # Within 60s cooldown, antigravity must be skipped immediately
+    r2 = await m.complete(
+        [ChatMessage("user", "hi again")],
+        [],
+        preferred="antigravity",
+        fallback_override=["glm"],
+    )
+    assert r2.message.content == "from glm"
+    assert ag.calls == 1
+    assert glm.calls == 2
+    assert expensive.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_all_fail_does_not_leak_to_unlisted_provider():
+    ag = CountingFailProvider()
+    expensive = CountingOkProvider("expensive")
+    m = ProviderManager(
+        {"antigravity": ag, "expensive": expensive},
+        default="antigravity",
+        fallback=[],
+    )
+    with pytest.raises(RuntimeError):
+        await m.complete([ChatMessage("user", "hi")], [])
+    assert expensive.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_require_vision_prefers_vision_provider():
+    chat_p = CountingOkProvider("chat-only", provider_type="chat")
+    vlm_p = CountingOkProvider("vlm", provider_type="vision")
+    m = ProviderManager(
+        {"glm": chat_p, "vlm": vlm_p},
+        default="glm",
+        fallback=["vlm"],
+    )
+    r = await m.complete([ChatMessage("user", "see image")], [], require_vision=True)
+    assert r.message.content == "from vlm"
+    assert chat_p.calls == 0
+    assert vlm_p.calls == 1
+
+
+def test_get_embedding_config_returns_api_key(monkeypatch):
+    from lumina.llm.provider_manager import get_embedding_config
+
+    monkeypatch.setenv("TEST_EMB_KEY", "emb-secret-123")
+    cfg = {
+        "providers": [
+            {
+                "id": "emb",
+                "type": "embedding",
+                "base_url": "https://api.example.com/v1",
+                "model": "text-embedding-3-small",
+                "api_key": "${TEST_EMB_KEY}",
+            }
+        ]
+    }
+    assert get_embedding_config(cfg) == (
+        "https://api.example.com/v1",
+        "text-embedding-3-small",
+        "emb-secret-123",
+    )

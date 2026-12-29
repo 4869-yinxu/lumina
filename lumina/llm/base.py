@@ -10,6 +10,7 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any]
+    raw_error: str | None = None
 
 
 @dataclass
@@ -27,6 +28,8 @@ class ChatResponse:
 
 
 class LLMProvider(ABC):
+    provider_type: str = "chat"
+
     @abstractmethod
     async def complete(
         self,

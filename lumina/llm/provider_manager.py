@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import logging
 import os
 import re
+import time
 
 from lumina.llm.base import ChatMessage, ChatResponse, LLMProvider
 from lumina.llm.openai_compat import OpenAICompatProvider
+
+logger = logging.getLogger("lumina")
 
 _ENV_RE = re.compile(r"^\$\{([A-Za-z0-9_]+)\}$")
 
@@ -26,11 +30,15 @@ def load_providers_config(path: str) -> dict | None:
         return yaml.safe_load(f) or {}
 
 
-def get_embedding_config(cfg: dict | None) -> tuple[str, str] | None:
-    """从配置里找 type=embedding 的供应商，返回 (base_url, model)。"""
+def get_embedding_config(cfg: dict | None) -> tuple[str, str, str] | None:
+    """从配置里找 type=embedding 的供应商，返回 (base_url, model, api_key)。"""
     for p in (cfg or {}).get("providers", []) or []:
         if p.get("type") == "embedding":
-            return (_resolve(p.get("base_url", "")), _resolve(p.get("model", "")))
+            return (
+                str(_resolve(p.get("base_url", "")) or ""),
+                str(_resolve(p.get("model", "")) or ""),
+                str(_resolve(p.get("api_key", "")) or ""),
+            )
     return None
 
 
@@ -40,33 +48,83 @@ class ProviderManager(LLMProvider):
         providers: dict[str, LLMProvider],
         default: str,
         fallback: list[str],
+        *,
+        cooldown_seconds: float = 60.0,
     ):
         self.providers = providers
         self.default = default
         self.fallback = fallback or []
+        self.cooldown_seconds = cooldown_seconds
+        self._cooldown_until: dict[str, float] = {}
+
+    def clear_cooldowns(self) -> None:
+        self._cooldown_until.clear()
+
+    def _candidate_order(
+        self,
+        preferred: str | None = None,
+        fallback_override: list[str] | None = None,
+        require_vision: bool = False,
+    ) -> list[str]:
+        raw: list[str] = []
+        if preferred and preferred in self.providers:
+            raw.append(preferred)
+        chain = fallback_override if fallback_override is not None else [self.default, *self.fallback]
+        for pid in chain:
+            if pid and pid in self.providers and pid not in raw:
+                raw.append(pid)
+
+        if require_vision:
+            vision_first = [
+                pid
+                for pid in raw
+                if getattr(self.providers[pid], "provider_type", "chat") in ("vision", "multimodal")
+            ]
+            # 若显式链里没有 vision 节点，但全局配置了 vision/multimodal 节点，则将其置于首位
+            if not vision_first:
+                for pid, prov in self.providers.items():
+                    if getattr(prov, "provider_type", "chat") in ("vision", "multimodal"):
+                        vision_first.append(pid)
+            others = [pid for pid in raw if pid not in vision_first]
+            raw = vision_first + others
+        return raw
 
     async def complete(
         self,
         messages: list[ChatMessage],
         tools: list[dict],
         max_tokens: int = 2048,
+        *,
+        preferred: str | None = None,
+        fallback_override: list[str] | None = None,
+        require_vision: bool = False,
     ) -> ChatResponse:
-        order: list[str] = []
-        if self.default and self.default in self.providers:
-            order.append(self.default)
-        for pid in self.fallback:
-            if pid in self.providers and pid not in order:
-                order.append(pid)
-        for pid in self.providers:
-            if pid not in order:
-                order.append(pid)
+        candidates = self._candidate_order(
+            preferred=preferred,
+            fallback_override=fallback_override,
+            require_vision=require_vision,
+        )
+        if not candidates:
+            raise RuntimeError("no LLM provider available")
+
+        now = time.monotonic()
+        active = [pid for pid in candidates if self._cooldown_until.get(pid, 0.0) <= now]
+        if not active:
+            # 全部候选都在冷却期内时，挑选冷却最早结束的一个兜底尝试
+            earliest = min(candidates, key=lambda pid: self._cooldown_until.get(pid, 0.0))
+            active = [earliest]
 
         last_err: Exception | None = None
-        for pid in order:
+        for pid in active:
             try:
-                return await self.providers[pid].complete(messages, tools, max_tokens)
+                resp = await self.providers[pid].complete(messages, tools, max_tokens)
+                self._cooldown_until.pop(pid, None)
+                return resp
             except Exception as e:  # noqa: BLE001
                 last_err = e
+                if self.cooldown_seconds > 0:
+                    self._cooldown_until[pid] = time.monotonic() + self.cooldown_seconds
+                logger.warning("provider '%s' failed (cooldown %.0fs): %s", pid, self.cooldown_seconds, e)
         if last_err is not None:
             raise last_err
         raise RuntimeError("no LLM provider available")
@@ -76,6 +134,8 @@ class ProviderManager(LLMProvider):
         cls,
         cfg: dict | None,
         env_defaults: dict | None = None,
+        *,
+        cooldown_seconds: float = 60.0,
     ) -> "ProviderManager":
         env_defaults = env_defaults or {}
         providers: dict[str, LLMProvider] = {}
@@ -83,12 +143,14 @@ class ProviderManager(LLMProvider):
             pid = p.get("id")
             if not pid:
                 continue
-            if p.get("type") not in (None, "", "chat", "vision", "multimodal"):
+            ptype = p.get("type") or "chat"
+            if ptype not in ("chat", "vision", "multimodal"):
                 continue
             providers[pid] = OpenAICompatProvider(
-                api_key=_resolve(p.get("api_key", "")),
-                base_url=_resolve(p.get("base_url", "")),
-                model=_resolve(p.get("model", "")),
+                api_key=str(_resolve(p.get("api_key", "")) or ""),
+                base_url=str(_resolve(p.get("base_url", "")) or ""),
+                model=str(_resolve(p.get("model", "")) or ""),
+                provider_type=ptype,
             )
         if not providers:
             providers["deepseek"] = OpenAICompatProvider(
@@ -98,4 +160,4 @@ class ProviderManager(LLMProvider):
             )
         default = (cfg or {}).get("default_provider") or next(iter(providers))
         fallback = (cfg or {}).get("fallback") or []
-        return cls(providers, default, fallback)
+        return cls(providers, default, fallback, cooldown_seconds=cooldown_seconds)

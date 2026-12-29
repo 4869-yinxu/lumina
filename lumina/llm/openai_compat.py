@@ -8,9 +8,22 @@ from lumina.llm.base import ChatMessage, ChatResponse, LLMProvider, ToolCall
 
 
 class OpenAICompatProvider(LLMProvider):
-    def __init__(self, api_key: str, base_url: str, model: str):
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str,
+        model: str,
+        *,
+        provider_type: str = "chat",
+        timeout: float = 60.0,
+    ):
         self._model = model
-        self._client = AsyncOpenAI(api_key=api_key or "local", base_url=base_url)
+        self.provider_type = provider_type or "chat"
+        self._client = AsyncOpenAI(
+            api_key=api_key or "EMPTY",
+            base_url=base_url,
+            timeout=timeout,
+        )
 
     def _to_openai(self, m: ChatMessage) -> dict:
         msg: dict = {"role": m.role, "content": m.content}
@@ -30,6 +43,27 @@ class OpenAICompatProvider(LLMProvider):
             msg["tool_call_id"] = m.tool_call_id
         return msg
 
+    @staticmethod
+    def _parse_tool_call(tc) -> ToolCall:
+        raw_args = tc.function.arguments or "{}"
+        try:
+            parsed = json.loads(raw_args)
+            if not isinstance(parsed, dict):
+                return ToolCall(
+                    id=tc.id,
+                    name=tc.function.name,
+                    arguments={},
+                    raw_error=f"Invalid JSON arguments (expected JSON object, got {type(parsed).__name__}): {raw_args[:200]}",
+                )
+            return ToolCall(id=tc.id, name=tc.function.name, arguments=parsed)
+        except json.JSONDecodeError as e:
+            return ToolCall(
+                id=tc.id,
+                name=tc.function.name,
+                arguments={},
+                raw_error=f"Invalid JSON arguments: {e}. Raw: {raw_args[:200]}",
+            )
+
     async def complete(
         self,
         messages: list[ChatMessage],
@@ -44,14 +78,7 @@ class OpenAICompatProvider(LLMProvider):
         )
         choice = resp.choices[0]
         msg = choice.message
-        tool_calls = [
-            ToolCall(
-                id=tc.id,
-                name=tc.function.name,
-                arguments=json.loads(tc.function.arguments or "{}"),
-            )
-            for tc in (msg.tool_calls or [])
-        ]
+        tool_calls = [self._parse_tool_call(tc) for tc in (msg.tool_calls or [])]
         return ChatResponse(
             message=ChatMessage(
                 role="assistant",

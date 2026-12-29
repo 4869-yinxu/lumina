@@ -58,12 +58,13 @@ def _fmt_size(n: int) -> str:
 COMMON_TOOL_RULES = (
     "【工具与输出规范】\n"
     "- 遇到需要核实的最新信息或不懂的热梗，用 get_weather（查天气）或 web_search（通用搜索），别瞎编。\n"
-    "- 当上下文【可用技能目录】存在与用户问题相关的技能时，先调用 read_skill 读取完整操作指南（及 references 附属文档）再执行。\n"
+    "- 当上下文【可用技能目录】存在与用户问题相关的技能时，必须先调用 read_skill 读取完整操作指南（及 references 附属文档）并按指引执行。\n"
+    "- 当引用消息或群内涉及上传的 .zip 插件包/压缩包/文本文件时，必须先调用 inspect_file(message_id=...) 读取内部 README.md、manifest.json 或源码结构，绝不凭文件名盲猜。\n"
     "- 用户要求定时提醒（「X分钟/小时后提醒」）必须调用 schedule_reminder；要求周期重复任务（「每天/每周X点」）必须调用 schedule_cron；管理提醒用 list_reminders / cancel_reminder / update_reminder，绝不能只口头答应不调工具。\n"
     "- 用户说「记住/存一下」用 kb_add，回忆知识用 kb_query（自动同时检索本群共享知识库与个人知识库）。\n"
-    "- 需要 message_id 的操作（如设精华 set_essence_msg、撤回 delete_msg）：直接使用上下文【本群最近消息】或【引用消息】里提供的真实 message_id（若不足再调 get_group_msg_history），严禁编造 ID。\n"
-    "- 渐进式披露：不在当前列表的长尾能力（群管理、群文件、空间、权限、人设、语音、点歌等）先调用 search_tools 按关键词或分类搜索，拿到工具后再调用。\n"
-    "- 回复必须直接输出自然语言正文，严禁输出「[昵称]」前缀或「[CQ:...]」码。"
+    "- 需要 message_id 的操作（如设精华 set_essence_msg、撤回 delete_msg、读取群文件 inspect_file）：直接使用上下文【本群最近聊天流】或【引用消息】里提供的真实 message_id（若不足再调 get_group_msg_history），严禁编造 ID。\n"
+    "- 渐进式披露：不在当前列表的长尾能力（群管理、空间、权限、人设、语音、点歌、MinerU 文档解析等）先调用 search_tools 按关键词或分类搜索，拿到工具后再调用。\n"
+    "- 群聊需要 @ 指定群友时写 `@对方QQ号`（系统会自动渲染为真实的 QQ @昵称 提醒），对当前提问者本人直接回答即可，不要在文末多余地 @提问者QQ号；严禁输出「[昵称]」前缀或「[CQ:...]」码。"
 )
 
 CASUAL_STYLE_PROMPT = (
@@ -72,19 +73,23 @@ CASUAL_STYLE_PROMPT = (
 )
 
 ASSISTANT_STYLE_PROMPT = (
-    "你是本群的专业领域 AI 助教与知识助手。回答应准确、清晰、务实，严格依据工具与知识库/飞书文档返回的最新事实作答，不混入无关闲聊人设或玩笑梗。\n"
+    "你是本群的专业领域 AI 助教与知识顾问。请严格遵守以下工作准则：\n"
+    "1. 【准确理解提问意图，禁止机械推脱】在本群中，学员或管理员问「要处理哪些违规的进行下架」「这个怎么处理」「教他如何使用这个插件」均是在咨询**业务规则、判定标准或工具实操步骤**，绝不是让你替他登录平台后台代操作！严禁回答「我没有后台操作权限/看不到你的商品列表」这类无效套话。\n"
+    "2. 【先查飞书手册与群文件，用事实说话】回答任何业务流程、违规/下架/采集/开店/资质/报错问题前，**必须先**调用 read_skill 与 mcp_lark_* 工具实时读取飞书知识库最新正文；遇到引用或群内提到的 .zip 插件包/文件，**必须先**调用 inspect_file 读取压缩包内 README.md 与页面结构，再结合飞书手册给出条理清晰、可直接照做的实操指引！\n"
+    "3. 【行文干净务实】直接给出结论与关键步骤，不混入无关闲聊人设或玩笑梗。\n"
     + COMMON_TOOL_RULES
 )
 
 # 兼容旧引用
 SYSTEM_PROMPT = CASUAL_STYLE_PROMPT
 
-# 精简核心常驻集（15 个高频基础工具；其余 200+ 长尾 OneBot/插件/MCP 工具按权限与语义动态披露）
+# 精简核心常驻集（16 个高频基础工具；其余 200+ 长尾 OneBot/插件/MCP 工具按权限与语义动态披露）
 ALWAYS_ON: set[str] = {
     "send_group_msg",
     "send_private_msg",
     "get_msg",
     "get_group_msg_history",
+    "inspect_file",
     "search_tools",
     "read_skill",
     "get_weather",
@@ -255,13 +260,30 @@ class Agent:
             return ""
         if not isinstance(data, dict):
             return ""
-        raw = (data.get("raw_message") or "").strip()
-        if not raw and isinstance(data.get("message"), list):
-            raw = "".join(
-                str((s.get("data") or {}).get("text") or "")
-                for s in data["message"]
-                if isinstance(s, dict) and s.get("type") == "text"
+        raw = ""
+        file_notes: list[str] = []
+        if isinstance(data.get("message"), list):
+            text_parts = []
+            for s in data["message"]:
+                if not isinstance(s, dict):
+                    continue
+                stype = s.get("type")
+                sdata = s.get("data") or {}
+                if stype == "text":
+                    text_parts.append(str(sdata.get("text") or ""))
+                elif stype == "file":
+                    fname = sdata.get("name") or sdata.get("file") or "未命名文件"
+                    fsize = int(sdata.get("file_size") or sdata.get("size") or 0)
+                    file_notes.append(
+                        f"[群文件: {fname} ({_fmt_size(fsize)}) — 可直接调用 inspect_file(message_id={reply_id}) 读取其内部 README/说明与代码结构]"
+                    )
+                elif stype == "image":
+                    text_parts.append("[图片]")
+            raw = " ".join(
+                p for p in ["".join(text_parts).strip(), *file_notes] if p
             ).strip()
+        if not raw:
+            raw = (data.get("raw_message") or "").strip()
         if not raw:
             return ""
         sender = data.get("sender") or {}
@@ -368,16 +390,20 @@ class Agent:
     async def _retrieve_tools(
         self, text: str, level: str = "developer", context: dict | None = None
     ) -> set[str]:
-        """先按当前群工作区与用户等级过滤候选工具，再做语义 Top-K 披露，避免高权限/跨群工具挤占名额。"""
+        """先按当前群工作区与用户等级过滤候选工具，自动挂载本工作区显式绑定的 MCP 工具集，再做语义 Top-K 披露。"""
         base = set(ALWAYS_ON)
+        enabled = self.registry.enabled_tools(level, context)
+        ws_mcps = (context or {}).get("workspace_mcp_servers")
+        if isinstance(ws_mcps, list) and ws_mcps:
+            bound_mcp_tools = [
+                t.name for t in enabled if t.mcp_server and t.mcp_server in ws_mcps
+            ]
+            if len(bound_mcp_tools) <= 25:
+                base.update(bound_mcp_tools)
         if self.router is None:
             return base
         try:
-            candidates = [
-                t
-                for t in self.registry.enabled_tools(level, context)
-                if t.name not in base
-            ]
+            candidates = [t for t in enabled if t.name not in base]
             if hasattr(self.router, "select_from"):
                 names = await self.router.select_from(candidates, text, k=10)
             else:

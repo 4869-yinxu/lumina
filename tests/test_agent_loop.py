@@ -491,3 +491,51 @@ async def test_long_tool_result_not_truncated_at_4000_chars(tmp_path):
     tool_msgs = [m for m in provider.messages if m.role == "tool"]
     assert len(tool_msgs) == 1
     assert "章节尾_类目自动纠正处理指引" in tool_msgs[0].content
+
+
+def test_format_outbound_group_message_converts_qq_mentions_only():
+    from lumina.onebot.events import format_outbound_group_message
+
+    # Plain message with no @digits stays a string
+    assert format_outbound_group_message("普通回复 user@example.com") == "普通回复 user@example.com"
+
+    # Leading / inline @QQ digits become real OneBot 'at' segments, preserving emails
+    segs = format_outbound_group_message("@3094334362 请看步骤，有问题发 a@123456.com 或问 @2337302325")
+    assert isinstance(segs, list)
+    at_qqs = [s["data"]["qq"] for s in segs if s["type"] == "at"]
+    assert at_qqs == ["3094334362", "2337302325"]
+    full_txt = "".join(s["data"].get("text", "") for s in segs if s["type"] == "text")
+    assert "a@123456.com" in full_txt
+
+
+@pytest.mark.asyncio
+async def test_workspace_bound_mcp_tools_auto_disclosed_without_search_tools(tmp_path):
+    from lumina.tools.registry import Tool
+
+    reg = ToolRegistry([])
+    reg.add(
+        Tool(
+            name="mcp_lark_wiki_v2_space_getNode",
+            description="读取飞书知识库节点",
+            parameters={"type": "object", "properties": {}},
+            source="mcp",
+            mcp_server="lark",
+            allowed_groups={"1139553374"},
+        )
+    )
+    settings = make_settings(tmp_path)
+    agent = Agent(FakeProvider([]), reg, FakeClient({}), MemoryStore(settings.db_path), settings)
+    disclosed = await agent._retrieve_tools(
+        "要处理哪些违规的进行下架",
+        level="user",
+        context={"group_id": 1139553374, "workspace_mcp_servers": ["lark"]},
+    )
+    assert "mcp_lark_wiki_v2_space_getNode" in disclosed
+
+    # Other groups still never get mcp_lark_* disclosed
+    disclosed_other = await agent._retrieve_tools(
+        "要处理哪些违规的进行下架",
+        level="developer",
+        context={"group_id": 715440651, "workspace_mcp_servers": None},
+    )
+    assert "mcp_lark_wiki_v2_space_getNode" not in disclosed_other

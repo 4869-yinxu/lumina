@@ -97,3 +97,25 @@ def normalize_cq_text(event: MessageEvent) -> tuple[str, int | None]:
     text = _CQ_FILE_RE.sub("[文件]", text)
     text = _CQ_ANY_RE.sub(lambda m: f"[{m.group(1)}]", text)
     return text.strip() or "[图片]", reply_id
+
+
+_OUTBOUND_AT_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@(\d{5,12})(?![A-Za-z0-9.])")
+
+
+def format_outbound_group_message(text: str) -> str | list[dict]:
+    """将群回复中的 `@123456789` 转为真实 OneBot `at` 消息段（跳过邮箱地址），避免裸露冷冰冰的纯数字。"""
+    if not text or "@" not in text:
+        return text
+    matches = list(_OUTBOUND_AT_RE.finditer(text))
+    if not matches:
+        return text
+    segments: list[dict] = []
+    pos = 0
+    for m in matches:
+        if m.start() > pos:
+            segments.append({"type": "text", "data": {"text": text[pos : m.start()]}})
+        segments.append({"type": "at", "data": {"qq": m.group(1)}})
+        pos = m.end()
+    if pos < len(text):
+        segments.append({"type": "text", "data": {"text": text[pos:]}})
+    return segments

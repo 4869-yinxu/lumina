@@ -66,6 +66,7 @@ from lumina.agent.reminders import (
     schedule_reminder_tool,
     update_reminder_tool,
 )
+from lumina.agent.file_inspector import inspect_file_tool
 from lumina.agent.weather import get_weather_tool
 from lumina.agent.websearch import web_search_tool
 from lumina.config import get_settings
@@ -74,7 +75,7 @@ from lumina.llm.provider_manager import ProviderManager, get_embedding_config, l
 from lumina.memory.store import MemoryStore
 from lumina.mcp_client import McpClient, load_mcp_config, mcp_tool_to_agent_tool
 from lumina.onebot.client import OneBotClient
-from lumina.onebot.events import is_mentioned, parse_event
+from lumina.onebot.events import format_outbound_group_message, is_mentioned, parse_event
 from lumina.onebot.schema import load_actions
 from lumina.tools.discovery import search_tools_tool
 from lumina.tools.registry import ToolRegistry
@@ -223,6 +224,7 @@ async def main() -> None:
 
     registry.add(web_search_tool(settings.tavily_api_key))
     registry.add(get_weather_tool())
+    registry.add(inspect_file_tool(client))
     registry.add(search_tools_tool(registry))
 
     # MCP servers：支持 stdio / sse / streamable_http 多协议与群工作区隔离
@@ -339,7 +341,10 @@ async def main() -> None:
             if event.message_type == "group":
                 await client.call_action(
                     "send_group_msg",
-                    {"group_id": event.group_id, "message": reply},
+                    {
+                        "group_id": event.group_id,
+                        "message": format_outbound_group_message(reply),
+                    },
                 )
             else:
                 await client.call_action(

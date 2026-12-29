@@ -155,3 +155,88 @@ async def test_sanitize_reply_strips_speaker_and_cq_noise(tmp_path):
     assert reply == "你好呀"
     recent = await memory.recent("group:1078607099")
     assert recent[-1].content == "你好呀"
+
+
+def test_should_ignore_group_message_mention_only(tmp_path):
+    from lumina.agent.group_config import GroupConfig
+    from lumina.main import should_ignore_group_message
+
+    cfg = GroupConfig(str(tmp_path / "group_config.json"))
+    cfg.set_reply_mode(715440651, "mention_only")
+    plain = MessageEvent("group", 111, 715440651, [], "hello", 1)
+    at_bot = MessageEvent(
+        "group", 111, 715440651, [{"type": "at", "data": {"qq": "3837425549"}}], "[CQ:at,qq=3837425549] hi", 1
+    )
+    # 即使启动时 bot_id=0，只要不知道 bot_id 或未 @ 机器人就必须跳过
+    assert should_ignore_group_message(cfg, plain, bot_id=0, self_id=0) is True
+    assert should_ignore_group_message(cfg, plain, bot_id=0, self_id=3837425549) is True
+    assert should_ignore_group_message(cfg, at_bot, bot_id=0, self_id=3837425549) is False
+
+    cfg.set_reply_mode(715440651, "all")
+    assert should_ignore_group_message(cfg, plain, bot_id=0, self_id=0) is False
+
+
+@pytest.mark.asyncio
+async def test_quoted_reply_resolves_get_msg_into_context(tmp_path):
+    reg = ToolRegistry([])
+    provider = FakeProvider([ChatResponse(ChatMessage("assistant", "ok"), "stop")])
+    client = FakeClient({
+        "get_group_info": {"group_name": "夜包子"},
+        "get_msg": {
+            "raw_message": "重庆邮电大学明天天气怎么样",
+            "sender": {"nickname": "蓝吃白饭"},
+        },
+    })
+    settings = make_settings(tmp_path)
+    agent = Agent(provider, reg, client, MemoryStore(settings.db_path), settings)
+    await agent.handle_message(
+        MessageEvent(
+            "group",
+            2337302325,
+            1078607099,
+            [{"type": "reply", "data": {"id": "-1371353607"}}, {"type": "text", "data": {"text": "重新查询"}}],
+            "[CQ:reply,id=-1371353607] 重新查询",
+            1,
+            sender_nickname="4869",
+        )
+    )
+    system = provider.messages[0].content
+    assert "重庆邮电大学明天天气怎么样" in system
+    assert "message_id=-1371353607" in system
+    assert any(c[0] == "get_msg" and c[1] == {"message_id": -1371353607} for c in client.calls)
+
+    from lumina.agent.loop import ALWAYS_ON
+    assert "get_group_msg_history" in ALWAYS_ON
+    assert "set_essence_msg" in ALWAYS_ON
+
+
+@pytest.mark.asyncio
+async def test_essence_request_prefetches_group_history_message_ids(tmp_path):
+    reg = ToolRegistry([])
+    provider = FakeProvider([ChatResponse(ChatMessage("assistant", "ok"), "stop")])
+    client = FakeClient({
+        "get_group_info": {"group_name": "Temu-淘金出海"},
+        "get_group_msg_history": {
+            "messages": [
+                {"message_id": 1786958782, "user_id": 2337302325, "raw_message": "https://example.com/1", "sender": {"nickname": "4869"}},
+                {"message_id": 1157540381, "user_id": 2337302325, "raw_message": "https://example.com/2", "sender": {"nickname": "4869"}},
+            ]
+        },
+    })
+    settings = make_settings(tmp_path)
+    agent = Agent(provider, reg, client, MemoryStore(settings.db_path), settings)
+    await agent.handle_message(
+        MessageEvent(
+            "group",
+            2337302325,
+            1139553374,
+            [{"type": "text", "data": {"text": "将我以上的内容设置为精华"}}],
+            "将我以上的内容设置为精华",
+            999,
+            sender_nickname="4869",
+        )
+    )
+    system = provider.messages[0].content
+    assert "message_id=1786958782" in system
+    assert "message_id=1157540381" in system
+    assert any(c[0] == "get_group_msg_history" for c in client.calls)

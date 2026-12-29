@@ -65,6 +65,7 @@ from lumina.agent.reminders import (
     schedule_reminder_tool,
     update_reminder_tool,
 )
+from lumina.agent.weather import get_weather_tool
 from lumina.agent.websearch import web_search_tool
 from lumina.config import get_settings
 from lumina.llm.provider_manager import ProviderManager, get_embedding_config, load_providers_config
@@ -80,6 +81,21 @@ from lumina.web import app, install_log_ring, state
 logger = logging.getLogger("lumina")
 
 ACTIONS_PATH = Path(__file__).parent / "tools" / "snowluma_actions.json"
+
+
+def should_ignore_group_message(
+    group_config: GroupConfig,
+    event,
+    bot_id: int,
+    self_id: int = 0,
+) -> bool:
+    """mention_only 模式下未 @ 机器人（或 bot_id 未知）时跳过回复，避免启动竞态导致刷屏。"""
+    if group_config.reply_mode(event.group_id) != "mention_only":
+        return False
+    effective_id = bot_id or self_id
+    if not effective_id:
+        return True
+    return not is_mentioned(event, effective_id)
 
 
 async def main() -> None:
@@ -198,6 +214,7 @@ async def main() -> None:
     registry.add(kb_delete_tool(kb))
 
     registry.add(web_search_tool(settings.tavily_api_key))
+    registry.add(get_weather_tool())
     registry.add(search_tools_tool(registry))
 
     # MCP servers：工具自动注入 registry（渐进披露，可用 search_tools 找到）
@@ -284,16 +301,19 @@ async def main() -> None:
     )
 
     async def on_event(payload: dict) -> None:
+        nonlocal bot_id
         if payload.get("post_type") == "message":
             logger.info("EVENT %s", json.dumps(payload, ensure_ascii=False)[:800])
+        if not bot_id and payload.get("self_id"):
+            bot_id = int(payload.get("self_id") or 0)
+            state.bot_id = bot_id
+            logger.info("resolved bot self_id from event = %s", bot_id)
         event = parse_event(payload)
         if event is None:
             return
         if event.message_type == "group":
-            if (
-                group_config.reply_mode(event.group_id) == "mention_only"
-                and bot_id
-                and not is_mentioned(event, bot_id)
+            if should_ignore_group_message(
+                group_config, event, bot_id, int(payload.get("self_id") or 0)
             ):
                 return
         stats_store.bump("messages")

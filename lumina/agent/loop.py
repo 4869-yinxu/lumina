@@ -60,6 +60,9 @@ SYSTEM_PROMPT = (
     "【人设】用户要求「设人设/换人设/这个人设」时，用 list_personas / set_persona / create_persona 工具。\n"
     "【权限】最高权限者说「给XX升vip/svip」「取消XX的权限」「查权限」时，用 grant_permission / revoke_permission / list_permissions 工具；"
     "说「开启/关闭某工具的权限」时用 set_risky_permission 工具。\n"
+    "【精华/撤回/消息操作】需要 message_id 的操作（如 set_essence_msg 设精华、delete_msg 撤回）："
+    "若用户引用了某条消息，直接用上下文里的被引用 message_id；"
+    "若用户说「把以上/上面/刚才的内容设为精华」，必须先调用 get_group_msg_history(group_id=当前群) 获取最近消息的真实 message_id 后再逐条调用，严禁猜测或编造 message_id。\n"
     "群消息以「[昵称] 内容」标记发言者，要能区分不同成员。每次会告知当前群、发送者、当前时间。"
     "注意：「[昵称]」和「[CQ:...]」只是上下文里的内部标记，你的回复必须直接输出自然语言正文，"
     "严禁在回复中输出「[昵称]」前缀或「[CQ:reply,...]」「[CQ:at,...]」等 CQ 码。\n"
@@ -70,6 +73,7 @@ META_TOOLS = {
     "send_group_msg",
     "send_private_msg",
     "search_tools",
+    "get_weather",
     "web_search",
 }
 
@@ -78,6 +82,9 @@ ALWAYS_ON = {
     "send_private_msg",
     "send_msg",
     "get_msg",
+    "get_group_msg_history",
+    "set_essence_msg",
+    "get_weather",
     "get_group_list",
     "get_group_info",
     "get_group_member_list",
@@ -193,7 +200,79 @@ class Agent:
         self._group_names[gid] = name
         return name
 
-    def _context(self, event: MessageEvent, group_name: str, level: str) -> str:
+    async def _resolve_reply_text(self, event: MessageEvent) -> str:
+        """若当前消息包含 OneBot reply 引用段，调用 get_msg 拉取被引用消息正文。"""
+        rid = None
+        for seg in event.message:
+            if seg.get("type") == "reply":
+                rid = (seg.get("data") or {}).get("id")
+                if rid is not None:
+                    break
+        if rid is None:
+            return ""
+        try:
+            mid: int | str = int(rid)
+        except (TypeError, ValueError):
+            mid = str(rid)
+        try:
+            data = await self.client.call_action("get_msg", {"message_id": mid})
+        except Exception:  # noqa: BLE001
+            return ""
+        if not isinstance(data, dict):
+            return ""
+        raw = (data.get("raw_message") or "").strip()
+        if not raw and isinstance(data.get("message"), list):
+            raw = "".join(
+                str((s.get("data") or {}).get("text") or "")
+                for s in data["message"]
+                if isinstance(s, dict) and s.get("type") == "text"
+            ).strip()
+        if not raw:
+            return ""
+        sender = data.get("sender") or {}
+        who = sender.get("card") or sender.get("nickname") or str(data.get("user_id") or "")
+        body = f"{who}: {raw}" if who else raw
+        return f"[message_id={mid}] {body}"
+
+    async def _resolve_group_history(self, event: MessageEvent) -> str:
+        """群消息涉及「精华/撤回」时预拉取最近群消息及其真实 message_id，避免小模型猜测或照抄拒答。"""
+        if event.message_type != "group":
+            return ""
+        raw_text = event.raw_message or ""
+        if not any(k in raw_text for k in ("精华", "撤回")):
+            return ""
+        try:
+            data = await self.client.call_action(
+                "get_group_msg_history", {"group_id": event.group_id, "count": 15}
+            )
+        except Exception:  # noqa: BLE001
+            return ""
+        msgs = (data or {}).get("messages") if isinstance(data, dict) else None
+        if not isinstance(msgs, list):
+            return ""
+        lines = []
+        for m in msgs[-15:]:
+            if not isinstance(m, dict):
+                continue
+            mid = m.get("message_id")
+            if mid is None or mid == event.message_id:
+                continue
+            uid = m.get("user_id", "")
+            sender = m.get("sender") or {}
+            who = sender.get("card") or sender.get("nickname") or str(uid)
+            body = (m.get("raw_message") or "").strip().replace("\n", " ")[:120]
+            if body:
+                lines.append(f"- message_id={mid} | qq={uid}({who}): {body}")
+        return "\n".join(lines)
+
+    def _context(
+        self,
+        event: MessageEvent,
+        group_name: str,
+        level: str,
+        reply_quote: str = "",
+        recent_group_msgs: str = "",
+    ) -> str:
         now = datetime.now(ZoneInfo(self.settings.timezone)).strftime("%Y-%m-%d %H:%M:%S")
         label = event.sender_nickname or str(event.user_id)
         who = f"{label}（{event.user_id}，权限：{level}）"
@@ -233,6 +312,13 @@ class Agent:
                 "。要用它时，用 get_group_file_url 拿下载链接，download_file 下载，"
                 "再交给 mcp_mineru_parse_documents 解析。"
                 "注意：MinerU 单文件上限 200MB（免费 Flash 模式 10MB），超过就直接说明太大、建议压缩或转 PDF，不要硬下载。"
+            )
+        if reply_quote:
+            ctx += f"本消息引用了之前的消息：「{reply_quote}」（对方说「重新查询/翻译/总结」等指代的就是这条被引用的消息）。"
+        if recent_group_msgs:
+            ctx += (
+                "\n【本群最近消息与真实 message_id（供 set_essence_msg / delete_msg 直接使用，禁止说找不到消息或拒绝）】\n"
+                + recent_group_msgs
             )
         return ctx
 
@@ -386,6 +472,8 @@ class Agent:
         }
 
         group_name = await self._resolve_group_name(event)
+        reply_quote = await self._resolve_reply_text(event)
+        recent_group_msgs = await self._resolve_group_history(event)
         skill_prompts = (
             [s["prompt"] for s in self.skill_store.match(event.raw_message)]
             if self.skill_store
@@ -407,7 +495,13 @@ class Agent:
             )
             task_note = f"{task_note}\n\n{guard}".strip()
         system = self._system(
-            self._context(event, group_name, level),
+            self._context(
+                event,
+                group_name,
+                level,
+                reply_quote=reply_quote,
+                recent_group_msgs=recent_group_msgs,
+            ),
             event.group_id,
             event.user_id,
             skill_prompts,
@@ -446,7 +540,7 @@ class Agent:
 
     async def run_task(self, task_prompt: str, context: dict) -> str:
         now = datetime.now(ZoneInfo(self.settings.timezone)).strftime("%Y-%m-%d %H:%M:%S")
-        note = f"这是一个定时任务，当前时间：{now}。请执行这个任务，用工具获取需要的信息（如天气用 web_search），完成后给出结果。"
+        note = f"这是一个定时任务，当前时间：{now}。请执行这个任务，用工具获取需要的信息（如天气用 get_weather，其他搜索用 web_search），完成后给出结果。"
         system = self._system(note, context.get("group_id"), context.get("user_id"))
         messages = [
             ChatMessage(role="system", content=system),

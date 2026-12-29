@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 from lumina.tools.registry import Tool
+
+logger = logging.getLogger("lumina")
 
 
 def _ddg_search(query: str, max_results: int = 5) -> list[dict]:
@@ -43,9 +46,13 @@ async def search(arguments: dict, tavily_api_key: str = "") -> dict:
         return {"error": "搜索关键词为空"}
     try:
         if tavily_api_key:
-            results = await asyncio.to_thread(_tavily_search, query, tavily_api_key, 5)
-        else:
-            results = await asyncio.to_thread(_ddg_search, query, 5)
+            try:
+                results = await asyncio.to_thread(_tavily_search, query, tavily_api_key, 5)
+                if results:
+                    return {"query": query, "results": results}
+            except Exception as e:  # noqa: BLE001
+                logger.warning("tavily search failed, falling back to ddg: %s", e)
+        results = await asyncio.to_thread(_ddg_search, query, 5)
         return {"query": query, "results": results}
     except ImportError:
         return {"error": "搜索功能不可用（未安装 ddgs）"}

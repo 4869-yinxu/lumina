@@ -37,22 +37,3 @@ def load_actions(path: str | Path) -> list[ActionSchema]:
         )
         for a in data["actions"]
     ]
-
-
-def to_openai_tool(action: ActionSchema) -> dict:
-    properties = {
-        p.name: {"type": p.type, "description": p.description} for p in action.params
-    }
-    required = [p.name for p in action.params if p.required]
-    return {
-        "type": "function",
-        "function": {
-            "name": action.name,
-            "description": action.description,
-            "parameters": {
-                "type": "object",
-                "properties": properties,
-                "required": required,
-            },
-        },
-    }

@@ -80,8 +80,8 @@ class ProviderManager(LLMProvider):
                 for pid in raw
                 if getattr(self.providers[pid], "provider_type", "chat") in ("vision", "multimodal")
             ]
-            # 若显式链里没有 vision 节点，但全局配置了 vision/multimodal 节点，则将其置于首位
-            if not vision_first:
+            # 仅在未指定显式 fallback_override 时，才允许回退到全局配置的 vision/multimodal 节点
+            if not vision_first and fallback_override is None:
                 for pid, prov in self.providers.items():
                     if getattr(prov, "provider_type", "chat") in ("vision", "multimodal"):
                         vision_first.append(pid)

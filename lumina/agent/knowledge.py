@@ -127,12 +127,28 @@ class KnowledgeBase:
                 except Exception:  # noqa: BLE001
                     pass
 
-        # 中文二元组 + 关键词打分兜底（解决连续中文无空格分词及非连续多词查询）
-        cur = await conn.execute(
-            f"SELECT id, namespace, text FROM kb_docs WHERE namespace IN ({placeholders}) "
-            f"ORDER BY id DESC LIMIT 300",
-            tuple(ns_list),
-        )
+        # 中文二元组 + 关键词 SQL LIKE 预过滤打分（突破 300 条硬上限，同时解决连续中文无空格分词与多词查询）
+        like_units = [q_clean.lower(), *tokens[:6], *bigrams[:12]]
+        like_units = [
+            u.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            for u in dict.fromkeys(like_units)
+            if u
+        ]
+        if like_units:
+            like_clause = " OR ".join("LOWER(text) LIKE ? ESCAPE '\\'" for _ in like_units)
+            like_params = [f"%{u}%" for u in like_units]
+            cur = await conn.execute(
+                f"SELECT id, namespace, text FROM kb_docs "
+                f"WHERE namespace IN ({placeholders}) AND ({like_clause}) "
+                f"ORDER BY id DESC LIMIT 1000",
+                (*ns_list, *like_params),
+            )
+        else:
+            cur = await conn.execute(
+                f"SELECT id, namespace, text FROM kb_docs WHERE namespace IN ({placeholders}) "
+                f"ORDER BY id DESC LIMIT 500",
+                tuple(ns_list),
+            )
         q_lower = q_clean.lower()
         for doc_id, ns, txt in await cur.fetchall():
             low = (txt or "").lower()
@@ -235,11 +251,8 @@ def _read_namespaces(context: dict, scope: str = "auto") -> list[str]:
         return [uid_ns]
     if scope == "group":
         return [f"group:{gid}"] if gid else [uid_ns]
-    if isinstance(ws_ns, list) and ws_ns:
-        out = list(ws_ns)
-        if uid_ns not in out:
-            out.append(uid_ns)
-        return out
+    if isinstance(ws_ns, list):
+        return list(ws_ns)
     if gid:
         return [f"group:{gid}", uid_ns]
     return [uid_ns]

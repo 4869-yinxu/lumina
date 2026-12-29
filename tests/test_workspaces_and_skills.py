@@ -125,6 +125,25 @@ async def test_skill_md_progressive_disclosure_scoping_and_traversal_guard(tmp_p
     assert "error" in trav
     assert "TOP_SECRET" not in json.dumps(trav)
 
+    # Global casual JSON skill ("发说说") must NOT trigger in assistant workspace or when excluded from enabled_skills
+    store.create("发说说", "发说说,发空间", "用大肥鱼的口吻发一条说说")
+    assert store.match("帮我发空间", group_id=1078607099, style_mode="casual") != []
+    assert (
+        store.match(
+            "帮我发空间",
+            group_id=1139553374,
+            enabled_skills=["taojin-manual-lookup"],
+            style_mode="assistant",
+        )
+        == []
+    )
+    denied_json = await rt.run(
+        {"name": "发说说"},
+        None,
+        {"group_id": 1139553374, "workspace_skills": ["taojin-manual-lookup"]},
+    )
+    assert "error" in denied_json
+
 
 @pytest.mark.asyncio
 async def test_tool_retriever_select_from_pre_filtered_candidates():

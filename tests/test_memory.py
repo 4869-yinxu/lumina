@@ -95,3 +95,32 @@ async def test_legacy_migration_ambient_stream_and_char_budget(tmp_path):
     idxs = [r[1] for r in chk.execute("PRAGMA index_list('messages')").fetchall()]
     chk.close()
     assert "idx_messages_scope_id" in idxs
+
+
+@pytest.mark.asyncio
+async def test_memory_deduplicates_same_message_id_in_ambient_and_user_texts(tmp_path):
+    m = MemoryStore(str(tmp_path / "dedup.db"))
+    # Simulate double-write of the same message_id (e.g. ambient=True then ambient=False)
+    await m.append(
+        "group:1139553374",
+        "user",
+        "帮我查下手册",
+        user_id=1001,
+        sender_name="学员A",
+        message_id=555001,
+        is_ambient=True,
+    )
+    await m.append(
+        "group:1139553374",
+        "user",
+        "[学员A] 帮我查下手册",
+        user_id=1001,
+        sender_name="学员A",
+        message_id=555001,
+        is_ambient=False,
+    )
+    amb = await m.recent_ambient("group:1139553374", limit=10)
+    assert len([r for r in amb if r["message_id"] == 555001]) == 1
+    own = await m.recent_user_texts("group:1139553374", user_id=1001, limit=10)
+    assert len(own) == 1
+    await m.close()

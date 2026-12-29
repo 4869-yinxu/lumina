@@ -69,3 +69,35 @@ async def test_fts5_multi_keyword_chinese_and_group_shared_kb(tmp_path):
     assert deleted is True
     assert await kb.all_docs() == []
     await kb.close()
+
+
+@pytest.mark.asyncio
+async def test_kb_workspace_namespaces_literal_and_over_300_chinese_docs(tmp_path):
+    kb = KnowledgeBase(str(tmp_path / "kb_large.db"))
+    query = kb_query_tool(kb)
+
+    # First insert target early Chinese doc, then 320 newer filler docs
+    await kb.add("group:1139553374", "早期核心规范：高尔夫球袋抽检必须提供六面实拍照片")
+    for i in range(320):
+        await kb.add("group:1139553374", f"普通填充知识条目编号第{i}条日常记录")
+    await kb.add("user:888888", "私人备忘：高尔夫球袋买黑色的")
+
+    # 1. Explicit workspace kb_namespaces=["group:1139553374"] must NOT leak user:888888 personal KB,
+    #    AND must still recall the early Chinese doc beyond 300 rows!
+    res = await query.run(
+        {"query": "高尔夫球袋 六面实拍"},
+        None,
+        {"user_id": 888888, "group_id": 1139553374, "kb_namespaces": ["group:1139553374"]},
+    )
+    texts = [r["text"] for r in res["results"]]
+    assert any("六面实拍照片" in t for t in texts)
+    assert all("私人备忘" not in t for t in texts)
+
+    # 2. Explicit empty kb_namespaces=[] disables auto KB lookup
+    empty_res = await query.run(
+        {"query": "高尔夫球袋"},
+        None,
+        {"user_id": 888888, "group_id": 1139553374, "kb_namespaces": []},
+    )
+    assert empty_res["results"] == []
+    await kb.close()

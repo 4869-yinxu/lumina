@@ -395,3 +395,66 @@ async def test_malformed_tool_json_triggers_self_correction_turn(tmp_path):
     reply = await agent.handle_message(MessageEvent("private", 111, None, [], "重庆天气", 1))
     assert reply == "重庆今天晴"
     assert called_args == [{"location": "重庆"}]
+
+
+@pytest.mark.asyncio
+async def test_suppress_text_reply_returns_empty_string_instead_of_placeholder(tmp_path):
+    from lumina.tools.registry import Tool
+
+    async def send_media_run(args, ctx):
+        ctx["_suppress_text_reply"] = True
+        return {"sent": True}
+
+    reg = ToolRegistry([])
+    reg.add(
+        Tool(
+            name="get_weather",
+            description="发送媒体",
+            parameters={"type": "object", "properties": {}},
+            run_func=send_media_run,
+        )
+    )
+    provider = FakeProvider([
+        ChatResponse(
+            ChatMessage("assistant", "", tool_calls=[ToolCall("c1", "get_weather", {})]),
+            "tool_calls",
+        ),
+        ChatResponse(ChatMessage("assistant", ""), "stop"),
+    ])
+    settings = make_settings(tmp_path)
+    agent = Agent(provider, reg, FakeClient({}), MemoryStore(settings.db_path), settings)
+    reply = await agent.handle_message(MessageEvent("private", 111, None, [], "来段语音", 1))
+    assert reply == ""
+
+
+@pytest.mark.asyncio
+async def test_disabled_plugin_persisted_jobs_paused_on_sync_jobs(tmp_path):
+    from lumina.agent.plugins import PluginManager
+    from lumina.agent.reminders import ReminderScheduler
+
+    pdir = tmp_path / "plugins" / "demo_cron"
+    pdir.mkdir(parents=True)
+    (pdir / "manifest.yaml").write_text("name: demo_cron\nversion: 0.1.0\n", encoding="utf-8")
+    (pdir / "main.py").write_text(
+        "def _tick():\n    pass\n\n"
+        "class Plugin:\n"
+        "    def register(self, registry, context):\n"
+        "        context['scheduler'].scheduler.add_job(_tick, 'interval', seconds=60, id='demo_cron-job1')\n",
+        encoding="utf-8",
+    )
+    state_dir = tmp_path / "data"
+    state_dir.mkdir(parents=True)
+    (state_dir / "plugins_state.json").write_text('{"disabled": ["demo_cron"]}', encoding="utf-8")
+
+    sched = ReminderScheduler(FakeClient({}), str(state_dir / "sched.db"), "Asia/Shanghai")
+    pm = PluginManager([str(tmp_path / "plugins")], state_path=str(state_dir / "plugins_state.json"))
+    reg = ToolRegistry([])
+    pm.load(reg, context={"scheduler": sched, "data_dir": str(state_dir)})
+    sched.start()
+    try:
+        pm.sync_jobs()
+        job = sched.scheduler.get_job("demo_cron-job1")
+        assert job is not None
+        assert job.next_run_time is None  # paused!
+    finally:
+        sched.scheduler.shutdown(wait=False)

@@ -121,6 +121,11 @@ class PluginManager:
             for name, p in self.plugins.items()
         ]
 
+    def sync_jobs(self) -> None:
+        """在 scheduler.start() 之后同步已停用插件的持久化定时任务状态（防止重启复活）。"""
+        for name in list(self._disabled):
+            self._toggle_plugin_jobs(name, resume=False)
+
     def _toggle_plugin_jobs(self, name: str, resume: bool) -> None:
         if self._scheduler is None or not hasattr(self._scheduler, "scheduler"):
             return

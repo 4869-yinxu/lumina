@@ -447,7 +447,8 @@ async def kb_update(doc_id: int, req: Request):
 async def kb_delete(doc_id: int):
     if not state.kb:
         return {"error": "kb not ready"}
-    return await state.kb.delete_any(doc_id)
+    deleted = await state.kb.delete_any(doc_id)
+    return {"deleted": bool(deleted), "id": doc_id}
 
 
 # ------------------------------------------------------------------------ chat
@@ -983,9 +984,11 @@ async def index():
 async def spa_fallback(full_path: str):
     if full_path == "api" or full_path.startswith("api/"):
         return JSONResponse({"detail": "not found"}, status_code=404)
-    f = DIST_DIR / full_path
-    if f.is_file():
-        return FileResponse(f)
+    if DIST_DIR.exists():
+        dist_root = DIST_DIR.resolve()
+        candidate = (DIST_DIR / full_path).resolve()
+        if candidate.is_relative_to(dist_root) and candidate.is_file():
+            return FileResponse(candidate)
     index_file = DIST_DIR / "index.html"
     if index_file.exists():
         return FileResponse(index_file)

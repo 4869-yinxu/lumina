@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import contextlib
+import hmac
 import json
 import logging
 import os
@@ -86,6 +87,7 @@ def load_host_lark_stdio_spec() -> tuple[str, list[str], dict[str, str]]:
 def build_bridge_asgi_app(
     upstream: McpClient,
     allowed_tools: set[str] | frozenset[str] | None = READONLY_LARK_TOOLS,
+    bridge_token: str | None = None,
 ):
     server = Server("lumina-lark-mcp-bridge")
 
@@ -117,8 +119,10 @@ def build_bridge_asgi_app(
         if allowed_tools is not None and name not in allowed_tools:
             raise RuntimeError(f"Tool '{name}' is blocked by read-only host bridge policy")
         res = await upstream.call_tool(name, arguments or {})
-        if isinstance(res, dict) and "error" in res and len(res) == 1:
-            raise RuntimeError(str(res["error"]))
+        if isinstance(res, dict) and (
+            res.get("is_error") or ("error" in res and len(res) == 1)
+        ):
+            raise RuntimeError(str(res.get("error") or res))
         text = (
             res.get("result")
             if isinstance(res, dict) and set(res.keys()) == {"result"} and isinstance(res["result"], str)
@@ -131,7 +135,12 @@ def build_bridge_asgi_app(
         json_response=True,
         stateless=True,
         security_settings=TransportSecuritySettings(
-            enable_dns_rebinding_protection=False
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=[
+                "127.0.0.1:*",
+                "localhost:*",
+                "host.docker.internal:*",
+            ],
         ),
     )
 
@@ -155,7 +164,7 @@ def build_bridge_asgi_app(
             Route("/health", endpoint=health, methods=["GET"]),
         ],
     )
-    return _McpBridgeASGI(starlette_app, session_manager, lifespan)
+    return _McpBridgeASGI(starlette_app, session_manager, lifespan, bridge_token=bridge_token)
 
 
 class _McpBridgeASGI:
@@ -164,10 +173,13 @@ class _McpBridgeASGI:
         starlette_app: Starlette,
         session_manager: StreamableHTTPSessionManager,
         lifespan_fn=None,
+        *,
+        bridge_token: str | None = None,
     ):
         self._starlette = starlette_app
         self._session_manager = session_manager
         self._lifespan_fn = lifespan_fn
+        self._bridge_token = (bridge_token or "").strip()
 
     @contextlib.asynccontextmanager
     async def lifespan_context(self):
@@ -181,14 +193,28 @@ class _McpBridgeASGI:
         if scope["type"] == "http":
             path = (scope.get("path") or "").rstrip("/")
             if path == "/mcp":
+                if self._bridge_token:
+                    auth_val = ""
+                    for hk, hv in scope.get("headers") or []:
+                        if hk.lower() == b"authorization":
+                            auth_val = hv.decode("latin-1", errors="ignore").strip()
+                            break
+                    expected = f"Bearer {self._bridge_token}"
+                    if not hmac.compare_digest(auth_val, expected):
+                        resp = JSONResponse({"error": "unauthorized"}, status_code=401)
+                        await resp(scope, receive, send)
+                        return
                 await self._session_manager.handle_request(scope, receive, send)
                 return
         await self._starlette(scope, receive, send)
 
 
 def main() -> None:
-    host = os.environ.get("LARK_BRIDGE_HOST", "0.0.0.0")
+    host = os.environ.get("LARK_BRIDGE_HOST", "127.0.0.1")
     port = int(os.environ.get("LARK_BRIDGE_PORT", "8790"))
+    bridge_token = os.environ.get("LARK_BRIDGE_TOKEN", "").strip()
+    if not bridge_token:
+        raise RuntimeError("LARK_BRIDGE_TOKEN environment variable is required")
     cmd, args, env = load_host_lark_stdio_spec()
     upstream = McpClient(
         name="lark",
@@ -198,7 +224,7 @@ def main() -> None:
         transport="stdio",
         call_timeout=60.0,
     )
-    asgi_app = build_bridge_asgi_app(upstream)
+    asgi_app = build_bridge_asgi_app(upstream, bridge_token=bridge_token)
     uvicorn.run(asgi_app, host=host, port=port, log_level="info")
 
 

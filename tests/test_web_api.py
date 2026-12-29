@@ -412,6 +412,7 @@ async def test_kb_delete_uses_delete_any_and_skills_reload_api(web_env, monkeypa
         monkeypatch.setattr(state.kb, "delete_any", spy_delete_any)
         del_r = await client.delete(f"/api/kb/{doc_id}", headers=headers)
         assert del_r.status_code == 200
+        assert del_r.json() == {"deleted": True, "id": doc_id}
         assert called_ids == [doc_id]
 
         # SKILL.md reload endpoint

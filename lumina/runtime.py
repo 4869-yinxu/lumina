@@ -190,7 +190,11 @@ class RuntimeContainer:
         await self.stop_mcp(name)
         client = McpClient.from_config(resolved_cfg)
         await client.start()
-        tools = await client.list_tools()
+        try:
+            tools = await client.list_tools()
+        except Exception:
+            await client.close()
+            raise
         if self.registry is not None:
             for t in tools:
                 self.registry.add(

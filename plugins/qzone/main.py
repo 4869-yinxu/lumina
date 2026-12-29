@@ -151,7 +151,7 @@ async def _bot_uin() -> int:
 
 
 async def _check_comments():
-    if not _client or not _provider:
+    if not _client or not _current_provider():
         return
     try:
         listed = await _call_action("get_qzone_msg_list", {"num": 1})

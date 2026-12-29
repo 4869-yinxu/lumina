@@ -135,6 +135,28 @@ async def test_require_vision_prefers_vision_provider():
     assert vlm_p.calls == 1
 
 
+@pytest.mark.asyncio
+async def test_require_vision_never_escapes_explicit_fallback_override():
+    ag_p = CountingOkProvider("antigravity", provider_type="chat")
+    glm_p = CountingOkProvider("glm", provider_type="chat")
+    unlisted_vlm = CountingOkProvider("global-vlm", provider_type="vision")
+    m = ProviderManager(
+        {"antigravity": ag_p, "glm": glm_p, "global_vlm": unlisted_vlm},
+        default="glm",
+        fallback=["global_vlm"],
+    )
+    r = await m.complete(
+        [ChatMessage("user", "see image")],
+        [],
+        preferred="antigravity",
+        fallback_override=["glm"],
+        require_vision=True,
+    )
+    assert r.message.content == "from antigravity"
+    assert unlisted_vlm.calls == 0
+    assert ag_p.calls == 1
+
+
 def test_get_embedding_config_returns_api_key(monkeypatch):
     from lumina.llm.provider_manager import get_embedding_config
 

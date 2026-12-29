@@ -434,7 +434,10 @@ class Agent:
             )
             msg = resp.message
             if not msg.tool_calls:
-                return msg.content or "（无回复）", tool_traces
+                text_out = msg.content or ""
+                if not text_out.strip() and context.get("_suppress_text_reply"):
+                    return "", tool_traces
+                return text_out or "（无回复）", tool_traces
             messages.append(msg)
             for tc in msg.tool_calls:
                 if tc.raw_error:
@@ -610,6 +613,7 @@ class Agent:
                     clean_text,
                     group_id=event.group_id,
                     enabled_skills=workspace.enabled_skills,
+                    style_mode=workspace.style_mode,
                 )
             ]
             if self.skill_store

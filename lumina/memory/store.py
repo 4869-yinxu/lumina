@@ -122,15 +122,32 @@ class MemoryStore:
         return kept
 
     async def recent_ambient(self, scope: str, limit: int = 15) -> list[dict]:
-        """获取群最近聊天流（含未 @ 机器人的旁听消息与真实 message_id）。"""
+        """获取群最近聊天流（含未 @ 机器人的旁听消息与真实 message_id，按 message_id 自动去重）。"""
         conn = await self._conn()
         cur = await conn.execute(
             "SELECT id, role, content, ts, user_id, COALESCE(sender_name, ''), "
             "message_id, reply_to_id, COALESCE(is_ambient, 0) "
             "FROM messages WHERE scope = ? ORDER BY id DESC LIMIT ?",
-            (scope, limit),
+            (scope, max(limit * 2, limit)),
         )
-        rows = list(reversed(await cur.fetchall()))
+        raw_desc = await cur.fetchall()
+        by_mid: dict[int, int] = {}
+        dedup_desc = []
+        for r in raw_desc:
+            mid = r[6]
+            is_amb = bool(r[8])
+            if mid is not None:
+                if mid in by_mid:
+                    # Prefer non-ambient row if an earlier (older id) row is ambient
+                    prev_idx = by_mid[mid]
+                    if dedup_desc[prev_idx][8] and not is_amb:
+                        dedup_desc[prev_idx] = r
+                    continue
+                by_mid[mid] = len(dedup_desc)
+            dedup_desc.append(r)
+            if len(dedup_desc) >= limit:
+                break
+        rows = list(reversed(dedup_desc))
         return [
             {
                 "row_id": r[0],
@@ -149,16 +166,28 @@ class MemoryStore:
     async def recent_user_texts(
         self, scope: str, user_id: int, limit: int = 20
     ) -> list[str]:
-        """仅读取指定 user_id 本人的近期发言，用于后台精准画像抽取，杜绝群聊张冠李戴。"""
+        """仅读取指定 user_id 本人的近期发言（按 message_id 去重），用于后台精准画像抽取。"""
         conn = await self._conn()
         cur = await conn.execute(
-            "SELECT content FROM messages "
+            "SELECT content, message_id, COALESCE(is_ambient, 0) FROM messages "
             "WHERE scope = ? AND role = 'user' AND user_id = ? "
             "ORDER BY id DESC LIMIT ?",
-            (scope, int(user_id), limit),
+            (scope, int(user_id), max(limit * 2, limit)),
         )
-        rows = list(reversed(await cur.fetchall()))
-        return [r[0] for r in rows if r[0]]
+        raw_desc = await cur.fetchall()
+        seen_mids: set[int] = set()
+        dedup_desc: list[str] = []
+        for content, mid, _is_amb in raw_desc:
+            if not content:
+                continue
+            if mid is not None:
+                if mid in seen_mids:
+                    continue
+                seen_mids.add(mid)
+            dedup_desc.append(content)
+            if len(dedup_desc) >= limit:
+                break
+        return list(reversed(dedup_desc))
 
     async def clear(self, scope: str) -> None:
         conn = await self._conn()

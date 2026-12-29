@@ -236,13 +236,25 @@ async def test_lark_host_bridge_enforces_readonly_allowlist():
             return {"called": name, "args": arguments}
 
     upstream = FakeUpstream()
-    app = build_bridge_asgi_app(upstream)
+    app = build_bridge_asgi_app(upstream, bridge_token="bridge-secret-xyz")
     async with app.lifespan_context():
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://host.docker.internal:8790") as hc:
-            list_resp = await hc.post(
+            # Missing / wrong bearer token rejected with 401
+            unauth = await hc.post(
                 "/mcp",
                 headers={"Accept": "application/json, text/event-stream"},
+                json={"jsonrpc": "2.0", "id": 0, "method": "tools/list", "params": {}},
+            )
+            assert unauth.status_code == 401
+
+            auth_headers = {
+                "Accept": "application/json, text/event-stream",
+                "Authorization": "Bearer bridge-secret-xyz",
+            }
+            list_resp = await hc.post(
+                "/mcp",
+                headers=auth_headers,
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
             )
             assert list_resp.status_code == 200
@@ -252,7 +264,7 @@ async def test_lark_host_bridge_enforces_readonly_allowlist():
             # Disallowed write tool rejected even if invoked directly
             blocked_resp = await hc.post(
                 "/mcp",
-                headers={"Accept": "application/json, text/event-stream"},
+                headers=auth_headers,
                 json={
                     "jsonrpc": "2.0",
                     "id": 2,
@@ -262,4 +274,80 @@ async def test_lark_host_bridge_enforces_readonly_allowlist():
             )
             assert blocked_resp.status_code == 200
             assert blocked_resp.json()["result"].get("isError") is True
+
+            # Upstream {"error": "...", "is_error": True} propagates isError=True
+            upstream.call_tool = lambda name, arguments: asyncio.sleep(0, result={"error": "permission denied 131006", "is_error": True})
+            err_resp = await hc.post(
+                "/mcp",
+                headers=auth_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "wiki_v2_space_getNode", "arguments": {"token": "x"}},
+                },
+            )
+            assert err_resp.status_code == 200
+            assert err_resp.json()["result"].get("isError") is True
+
+
+def test_mcp_config_interpolates_inline_env_in_headers(tmp_path, monkeypatch):
+    monkeypatch.setenv("LARK_BRIDGE_TOKEN", "tok-98765")
+    cfg_file = tmp_path / "mcp_servers.yaml"
+    cfg_file.write_text(
+        "servers:\n"
+        "  - name: lark\n"
+        "    transport: streamable_http\n"
+        "    url: http://host.docker.internal:8790/mcp\n"
+        "    headers:\n"
+        "      Authorization: Bearer ${LARK_BRIDGE_TOKEN}\n",
+        encoding="utf-8",
+    )
+    loaded = load_mcp_config(str(cfg_file))
+    assert loaded[0]["headers"]["Authorization"] == "Bearer tok-98765"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_call_tool_reconnects_only_once(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    state = {"starts": 0, "failed_sessions": set()}
+
+    @asynccontextmanager
+    async def fake_transport():
+        yield ("r", "w")
+
+    @asynccontextmanager
+    async def fake_session(r, w):
+        state["starts"] += 1
+        sid = state["starts"]
+
+        class S:
+            async def initialize(self):
+                return None
+
+            async def call_tool(self, name, arguments):
+                await asyncio.sleep(0.02)
+                if sid == 1:
+                    raise BrokenPipeError("first session died")
+                return SimpleNamespace(
+                    isError=False,
+                    content=[SimpleNamespace(text='{"ok": true}')],
+                )
+
+        yield S()
+
+    client = McpClient("lark", command="npx", args=[])
+    monkeypatch.setattr(client, "_open_transport", lambda stack: stack.enter_async_context(fake_transport()))
+    monkeypatch.setattr(client, "_open_session", lambda stack, r, w: stack.enter_async_context(fake_session(r, w)))
+
+    await client.start()
+    r1, r2 = await asyncio.gather(
+        client.call_tool("wiki_get", {}),
+        client.call_tool("wiki_get", {}),
+    )
+    assert r1 == {"ok": True} and r2 == {"ok": True}
+    # Initial start (1) + ONE shared reconnect (2), NOT 3!
+    assert state["starts"] == 2
+    await client.close()
 

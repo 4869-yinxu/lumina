@@ -231,7 +231,11 @@ async def main() -> None:
         mcp = McpClient.from_config(scfg)
         try:
             await mcp.start()
-            tools = await mcp.list_tools()
+            try:
+                tools = await mcp.list_tools()
+            except Exception:
+                await mcp.close()
+                raise
             for t in tools:
                 registry.add(
                     mcp_tool_to_agent_tool(mcp, t, risk=scfg.get("risk", "safe"))
@@ -267,6 +271,7 @@ async def main() -> None:
 
     # 调度器在插件加载之后再启动：持久化的定时任务反序列化时需要能 import 插件模块。
     scheduler.start()
+    plugin_manager.sync_jobs()
 
     # resolve bot self_id
     bot_id = 0
@@ -321,10 +326,10 @@ async def main() -> None:
             ws = group_config.get_workspace(event.group_id)
             if not ws.enabled:
                 return
-            await agent.record_ambient(event)
             if should_ignore_group_message(
                 group_config, event, bot_id, int(payload.get("self_id") or 0)
             ):
+                await agent.record_ambient(event)
                 return
         stats_store.bump("messages")
         try:

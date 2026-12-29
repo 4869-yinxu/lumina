@@ -91,3 +91,31 @@ def test_group_scoped_mcp_tool_isolation_and_removal(tmp_path):
     assert removed == 1
     assert reg.get("mcp_lark_wiki_get", "user", user_taojin_ctx) is None
     assert len(changes) >= 3
+
+
+def test_remove_by_mcp_does_not_delete_sibling_prefix_server():
+    from lumina.tools.registry import Tool
+
+    reg = ToolRegistry([], allow_risky=set())
+    reg.add(
+        Tool(
+            name="mcp_lark_get",
+            description="lark tool",
+            parameters={"type": "object", "properties": {}},
+            source="mcp",
+            mcp_server="lark",
+        )
+    )
+    reg.add(
+        Tool(
+            name="mcp_lark_dev_get",
+            description="lark_dev tool",
+            parameters={"type": "object", "properties": {}},
+            source="mcp",
+            mcp_server="lark_dev",
+        )
+    )
+    removed = reg.remove_by_mcp("lark")
+    assert removed == 1
+    assert reg.get("mcp_lark_get", "user", {}) is None
+    assert reg.get("mcp_lark_dev_get", "user", {}) is not None

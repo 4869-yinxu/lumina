@@ -189,7 +189,7 @@ class SkillStore:
                         v.get("name", ""),
                         v.get("groups") or [],
                         group_id,
-                        None,
+                        enabled_skills,
                     ):
                         return {"error": f"当前会话无权访问技能 {name}"}
                     return {
@@ -277,16 +277,22 @@ class SkillStore:
         *,
         group_id: int | str | None = None,
         enabled_skills: list[str] | None = None,
+        style_mode: str = "casual",
     ) -> list[dict]:
-        """按触发词匹配轻量 JSON 技能（受群作用域约束）。"""
+        """按触发词匹配轻量 JSON 技能（受群作用域与工作区模式约束）。"""
         out = []
         msg = (message or "").lower()
         for v in self.data["skills"].values():
+            sname = v.get("name", "")
+            sgroups = v.get("groups") or []
+            if style_mode == "assistant" and not sgroups:
+                if enabled_skills is None or sname not in enabled_skills:
+                    continue
             if not self._allowed_in_group(
-                v.get("name", ""),
-                v.get("groups") or [],
+                sname,
+                sgroups,
                 group_id,
-                enabled_skills if v.get("groups") else None,
+                enabled_skills,
             ):
                 continue
             for t in v.get("trigger", []):

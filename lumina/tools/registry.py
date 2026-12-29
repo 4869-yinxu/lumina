@@ -107,7 +107,8 @@ class ToolRegistry:
         targets = [
             name
             for name, t in self._by_name.items()
-            if t.mcp_server == server_name or name.startswith(prefix)
+            if t.mcp_server == server_name
+            or (t.mcp_server is None and name.startswith(prefix))
         ]
         for name in targets:
             self._by_name.pop(name, None)

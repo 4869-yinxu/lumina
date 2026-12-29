@@ -17,14 +17,12 @@ from lumina.tools.registry import Tool
 
 logger = logging.getLogger("lumina")
 
-_ENV_RE = re.compile(r"^\$\{([A-Za-z0-9_]+)\}$")
+_ENV_RE = re.compile(r"\$\{([A-Za-z0-9_]+)\}")
 
 
 def _resolve(value: Any, env: dict) -> Any:
-    if isinstance(value, str):
-        m = _ENV_RE.match(value.strip())
-        if m:
-            return env.get(m.group(1), "")
+    if isinstance(value, str) and "${" in value:
+        return _ENV_RE.sub(lambda m: str(env.get(m.group(1), "")), value)
     return value
 
 
@@ -223,9 +221,10 @@ class McpClient:
                 async with self._reconnect_lock:
                     if self.session is None:
                         await self.start()
+            cur_session = self.session
             try:
                 result = await asyncio.wait_for(
-                    self.session.call_tool(name, arguments),
+                    cur_session.call_tool(name, arguments),
                     timeout=self.call_timeout,
                 )
                 return self._format_result(result)
@@ -236,8 +235,9 @@ class McpClient:
                     raise
                 logger.warning("MCP '%s' connection lost (%s), reconnecting once...", self.name, e)
                 async with self._reconnect_lock:
-                    await self.close()
-                    await self.start()
+                    if self.session is cur_session or self.session is None:
+                        await self.close()
+                        await self.start()
         raise RuntimeError(f"MCP '{self.name}' call_tool failed")
 
 

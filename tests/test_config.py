@@ -5,7 +5,7 @@ def test_settings_defaults():
     s = Settings(deepseek_api_key="k", _env_file=None)
     assert s.deepseek_model == "deepseek-flash"
     assert s.deepseek_base_url == "https://api.deepseek.com"
-    assert s.max_steps == 8
+    assert s.max_steps == 12
     assert s.allow_risky == []
 
 

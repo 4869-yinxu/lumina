@@ -207,36 +207,191 @@ async def test_quoted_reply_resolves_get_msg_into_context(tmp_path):
 
     from lumina.agent.loop import ALWAYS_ON
     assert "get_group_msg_history" in ALWAYS_ON
-    assert "set_essence_msg" in ALWAYS_ON
+    assert "read_skill" in ALWAYS_ON
+    assert len(ALWAYS_ON) <= 18
 
 
 @pytest.mark.asyncio
-async def test_essence_request_prefetches_group_history_message_ids(tmp_path):
+async def test_ambient_stream_visible_without_keyword_hack(tmp_path):
     reg = ToolRegistry([])
-    provider = FakeProvider([ChatResponse(ChatMessage("assistant", "ok"), "stop")])
-    client = FakeClient({
-        "get_group_info": {"group_name": "Temu-淘金出海"},
-        "get_group_msg_history": {
-            "messages": [
-                {"message_id": 1786958782, "user_id": 2337302325, "raw_message": "https://example.com/1", "sender": {"nickname": "4869"}},
-                {"message_id": 1157540381, "user_id": 2337302325, "raw_message": "https://example.com/2", "sender": {"nickname": "4869"}},
-            ]
-        },
-    })
+    provider = FakeProvider([ChatResponse(ChatMessage("assistant", "大家刚才在聊飞书文档"), "stop")])
+    client = FakeClient({"get_group_info": {"group_name": "Temu-淘金出海"}})
     settings = make_settings(tmp_path)
-    agent = Agent(provider, reg, client, MemoryStore(settings.db_path), settings)
+    memory = MemoryStore(settings.db_path)
+    agent = Agent(provider, reg, client, memory, settings)
+
+    # 3 条未 @bot 的群聊消息先进入旁听流
+    await agent.record_ambient(
+        MessageEvent("group", 2337302325, 1139553374, [{"type": "text", "data": {"text": "https://example.com/doc1"}}], "https://example.com/doc1", 1786958782, sender_nickname="4869")
+    )
+    await agent.record_ambient(
+        MessageEvent("group", 3023996221, 1139553374, [{"type": "text", "data": {"text": "这份SOP更新了"}}], "这份SOP更新了", 1157540381, sender_nickname="foodd")
+    )
+
+    # 不含「精华/撤回」字眼的普通总结/设精指代，也能直接看见旁听消息与真实 message_id！
     await agent.handle_message(
         MessageEvent(
             "group",
             2337302325,
             1139553374,
-            [{"type": "text", "data": {"text": "将我以上的内容设置为精华"}}],
-            "将我以上的内容设置为精华",
-            999,
+            [{"type": "at", "data": {"qq": "3837425549"}}, {"type": "text", "data": {"text": " 总结刚才大家聊了啥，并看下第一条ID"}}],
+            "[CQ:at,qq=3837425549] 总结刚才大家聊了啥，并看下第一条ID",
+            2000547939,
             sender_nickname="4869",
         )
     )
     system = provider.messages[0].content
-    assert "message_id=1786958782" in system
-    assert "message_id=1157540381" in system
-    assert any(c[0] == "get_group_msg_history" for c in client.calls)
+    assert "1786958782" in system
+    assert "https://example.com/doc1" in system
+    assert "这份SOP更新了" in system
+
+
+@pytest.mark.asyncio
+async def test_assistant_workspace_isolates_memes_persona_provider_and_skills(tmp_path):
+    from lumina.agent.group_config import GroupConfig
+    from lumina.agent.memes import MemeStore
+    from lumina.agent.persona import PersonaStore, WHALE_PERSONA
+    from lumina.agent.profile import UserProfileStore
+    from lumina.agent.skills import SkillStore, read_skill_tool
+    from lumina.llm.provider_manager import ProviderManager
+    from lumina.tools.registry import Tool
+
+    skills_dir = tmp_path / "skills"
+    (skills_dir / "taojin-manual-lookup").mkdir(parents=True)
+    (skills_dir / "taojin-manual-lookup" / "SKILL.md").write_text(
+        "---\nname: taojin-manual-lookup\ndescription: 查飞书淘金出海手册\ngroups:\n  - '1139553374'\n---\n正文步骤",
+        encoding="utf-8",
+    )
+    skill_store = SkillStore(str(tmp_path / "skills.json"), skill_dirs=[str(skills_dir)])
+
+    reg = ToolRegistry([])
+    reg.add(read_skill_tool(skill_store))
+    reg.add(
+        Tool(
+            name="mcp_lark_wiki",
+            description="读飞书wiki",
+            parameters={"type": "object", "properties": {}},
+            risk="safe",
+            mcp_server="lark",
+            allowed_groups={"1139553374"},
+            source="mcp",
+        )
+    )
+
+    ag_prov = FakeProvider([ChatResponse(ChatMessage("assistant", "来自antigravity"), "stop")])
+    glm_prov = FakeProvider([ChatResponse(ChatMessage("assistant", "来自glm"), "stop")])
+    pm = ProviderManager({"antigravity": ag_prov, "glm": glm_prov}, default="glm", fallback=[])
+
+    ps = PersonaStore(str(tmp_path / "personas.json"))
+    whale_id = ps.create("大肥鱼", WHALE_PERSONA)["id"]
+    ps.bind(whale_id, "global", None)
+    memes = MemeStore(str(tmp_path / "memes.json"))
+    profiles = UserProfileStore(str(tmp_path / "profiles.json"))
+    profiles.set_facts(888888, ["爱熬夜打游戏"])
+
+    gc = GroupConfig(str(tmp_path / "group_config.json"))
+    gc.update_workspace(
+        1139553374,
+        {
+            "style_mode": "assistant",
+            "provider_id": "antigravity",
+            "fallback_providers": ["glm"],
+            "enabled_mcp_servers": ["lark"],
+            "enabled_skills": ["taojin-manual-lookup"],
+        },
+    )
+
+    client = FakeClient({"get_group_info": {"group_name": "Temu-淘金出海"}})
+    settings = make_settings(tmp_path)
+    agent = Agent(
+        pm,
+        reg,
+        client,
+        MemoryStore(settings.db_path),
+        settings,
+        persona_store=ps,
+        skill_store=skill_store,
+        meme_store=memes,
+        profile_store=profiles,
+        group_config=gc,
+    )
+
+    # 1. 专业工作区群 1139553374：路由到 antigravity，屏蔽大肥鱼梗与跨群私人画像，暴露 taojin 技能目录
+    r_pro = await agent.handle_message(
+        MessageEvent("group", 888888, 1139553374, [], "手机号无法注册怎么办", 10, sender_nickname="学员A")
+    )
+    assert r_pro == "来自antigravity"
+    pro_sys = ag_prov.messages[0].content
+    assert "白米饭" not in pro_sys
+    assert "鲸鱼娘" not in pro_sys
+    assert "爱熬夜打游戏" not in pro_sys
+    assert "taojin-manual-lookup" in pro_sys
+
+    # 2. 普通水群 1078607099：走默认 glm，保留大肥鱼人设与梗库，看不到 taojin 技能
+    r_casual = await agent.handle_message(
+        MessageEvent("group", 888888, 1078607099, [], "出来摸鱼", 11, sender_nickname="学员A")
+    )
+    assert r_casual == "来自glm"
+    casual_sys = glm_prov.messages[0].content
+    assert "鲸鱼娘" in casual_sys
+    assert "taojin-manual-lookup" not in casual_sys
+
+
+def test_sanitize_reply_preserves_legitimate_brackets():
+    from lumina.agent.loop import _sanitize_reply
+
+    assert _sanitize_reply("[结论] 先查飞书手册") == "[结论] 先查飞书手册"
+    assert _sanitize_reply("[步骤1] 打开后台") == "[步骤1] 打开后台"
+    assert (
+        _sanitize_reply(
+            "[司马当活马懿] [CQ:reply,id=1][CQ:at,qq=2] 你好",
+            known_speakers={"司马当活马懿"},
+        )
+        == "你好"
+    )
+
+
+@pytest.mark.asyncio
+async def test_malformed_tool_json_triggers_self_correction_turn(tmp_path):
+    called_args = []
+
+    async def echo_run(args, ctx):
+        called_args.append(args)
+        return {"ok": True}
+
+    from lumina.tools.registry import Tool
+
+    reg = ToolRegistry([])
+    reg.add(
+        Tool(
+            name="get_weather",
+            description="查天气",
+            parameters={"type": "object", "properties": {"location": {"type": "string"}}, "required": ["location"]},
+            run_func=echo_run,
+        )
+    )
+    provider = FakeProvider([
+        ChatResponse(
+            ChatMessage(
+                "assistant",
+                "",
+                tool_calls=[ToolCall("c_bad", "get_weather", {}, raw_error="Invalid JSON arguments: Expecting '}'")],
+            ),
+            "tool_calls",
+        ),
+        ChatResponse(
+            ChatMessage(
+                "assistant",
+                "",
+                tool_calls=[ToolCall("c_fix", "get_weather", {"location": "重庆"})],
+            ),
+            "tool_calls",
+        ),
+        ChatResponse(ChatMessage("assistant", "重庆今天晴"), "stop"),
+    ])
+    client = FakeClient({})
+    settings = make_settings(tmp_path)
+    agent = Agent(provider, reg, client, MemoryStore(settings.db_path), settings)
+    reply = await agent.handle_message(MessageEvent("private", 111, None, [], "重庆天气", 1))
+    assert reply == "重庆今天晴"
+    assert called_args == [{"location": "重庆"}]

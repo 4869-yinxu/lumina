@@ -129,3 +129,58 @@ async def test_reverse_ws_event_delivery():
         assert received[0]["raw_message"] == "hi"
     finally:
         server.cancel()
+
+
+@pytest.mark.asyncio
+async def test_ws_dispatches_different_groups_concurrently():
+    import time
+    from lumina.onebot.events import normalize_cq_text
+
+    ev = MessageEvent(
+        "group",
+        123,
+        456,
+        [
+            {"type": "reply", "data": {"id": "999"}},
+            {"type": "at", "data": {"qq": "3837425549", "name": "蓝吃白饭"}},
+            {"type": "text", "data": {"text": " 查一下"}},
+            {"type": "image", "data": {"summary": "[动画表情]"}},
+        ],
+        "[CQ:reply,id=999][CQ:at,qq=3837425549] 查一下[CQ:image,file=a.jpg]",
+        1001,
+    )
+    clean_text, reply_id = normalize_cq_text(ev)
+    assert reply_id == 999
+    assert "[CQ:" not in clean_text
+    assert "查一下" in clean_text
+
+    c = OneBotClient(
+        http_url="http://x/", ws_url="ws://x/", reverse_host="127.0.0.1", reverse_port=18092
+    )
+    finished = {}
+    g1_done = asyncio.Event()
+    g2_done = asyncio.Event()
+
+    async def on_event(e):
+        gid = e.get("group_id")
+        if gid == 1:
+            await asyncio.sleep(0.25)
+            finished[1] = time.monotonic()
+            g1_done.set()
+        elif gid == 2:
+            finished[2] = time.monotonic()
+            g2_done.set()
+
+    server = asyncio.create_task(c.serve_ws(on_event))
+    try:
+        await asyncio.sleep(0.15)
+        async with websockets.connect("ws://127.0.0.1:18092/ws") as ws:
+            t0 = time.monotonic()
+            await ws.send(json.dumps({"post_type": "message", "message_type": "group", "user_id": 1, "group_id": 1, "message": [], "raw_message": "slow", "message_id": 1}))
+            await ws.send(json.dumps({"post_type": "message", "message_type": "group", "user_id": 2, "group_id": 2, "message": [], "raw_message": "fast", "message_id": 2}))
+            await asyncio.wait_for(g2_done.wait(), timeout=0.15)
+            assert finished[2] - t0 < 0.15
+            await asyncio.wait_for(g1_done.wait(), timeout=0.5)
+            assert finished[1] > finished[2]
+    finally:
+        server.cancel()

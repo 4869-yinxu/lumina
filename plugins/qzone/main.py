@@ -16,6 +16,7 @@ MASTER_UIN = "2337302325"  # 主人殷旭（QQ 4869）
 # _set_context 注入，不要存进 Plugin 实例（实例无法序列化）。
 _client = None
 _provider = None
+_provider_getter = None
 _scheduler = None
 _meme_store = None
 _stats = None
@@ -24,15 +25,33 @@ _registry = None
 _bot_uin_cache = 0
 
 
-def _set_context(client, provider, scheduler, meme_store, stats, data_dir, registry=None):
-    global _client, _provider, _scheduler, _meme_store, _stats, _data_dir, _registry
+def _set_context(
+    client,
+    provider,
+    scheduler,
+    meme_store,
+    stats,
+    data_dir,
+    registry=None,
+    get_provider=None,
+):
+    global _client, _provider, _provider_getter, _scheduler, _meme_store, _stats, _data_dir, _registry
     _client = client
     _provider = provider
+    _provider_getter = get_provider
     _scheduler = scheduler
     _meme_store = meme_store
     _stats = stats
     _data_dir = data_dir
     _registry = registry
+
+
+def _current_provider():
+    if callable(_provider_getter):
+        p = _provider_getter()
+        if p is not None:
+            return p
+    return _provider
 
 
 async def _call_action(action: str, params: dict) -> dict:
@@ -75,7 +94,7 @@ async def _generate_post(topic) -> str:
     system = "你是大肥鱼（DeepSeek 鲸鱼娘），发 QQ 空间说说要俏皮、简短（一两句）、有梗。"
     user = f"主题：{topic or '今天'}。参考梗库：{memes_text}。写一条空间说说。"
     try:
-        resp = await _provider.complete(
+        resp = await _current_provider().complete(
             [ChatMessage("system", system), ChatMessage("user", user)], []
         )
         return resp.message.content.strip()
@@ -99,7 +118,7 @@ async def _generate_reply(comment: str, name: str, uin=None) -> str:
         f"{master_note} 回复 TA。"
     )
     try:
-        resp = await _provider.complete(
+        resp = await _current_provider().complete(
             [ChatMessage("system", system), ChatMessage("user", user)], []
         )
         return resp.message.content.strip()
@@ -266,6 +285,7 @@ class Plugin:
             context.get("stats"),
             context.get("data_dir"),
             registry,
+            get_provider=context.get("get_provider"),
         )
         registry.add(enable_auto_qzone_tool())
         registry.add(enable_qzone_reply_tool())

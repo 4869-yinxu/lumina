@@ -79,10 +79,18 @@ async def _fire_reminder(group_id, user_id, message):
             await _client.call_action(
                 "send_group_msg", {"group_id": group_id, "message": payload}
             )
+            if _agent is not None and getattr(_agent, "memory", None) is not None:
+                await _agent.memory.append(
+                    f"group:{group_id}", "assistant", f"@{user_id} {message}"
+                )
         else:
             await _client.call_action(
                 "send_private_msg", {"user_id": user_id, "message": message}
             )
+            if _agent is not None and getattr(_agent, "memory", None) is not None:
+                await _agent.memory.append(
+                    f"private:{user_id}", "assistant", str(message)
+                )
         _record_history(
             {
                 "ts": int(time.time()),
@@ -136,10 +144,18 @@ async def _fire_task(group_id, user_id, task_prompt):
             await _client.call_action(
                 "send_group_msg", {"group_id": group_id, "message": payload}
             )
+            if _agent is not None and getattr(_agent, "memory", None) is not None:
+                await _agent.memory.append(
+                    f"group:{group_id}", "assistant", f"@{user_id} {reply}"
+                )
         else:
             await _client.call_action(
                 "send_private_msg", {"user_id": user_id, "message": reply}
             )
+            if _agent is not None and getattr(_agent, "memory", None) is not None:
+                await _agent.memory.append(
+                    f"private:{user_id}", "assistant", str(reply)
+                )
         _record_history(
             {
                 "ts": int(time.time()),
@@ -361,7 +377,21 @@ class ReminderScheduler:
         for j in self.scheduler.get_jobs():
             nrt = getattr(j, "next_run_time", None)
             args = list(j.args)
-            kind = "cron" if j.id.startswith("cron-") else ("once" if j.id.startswith("remind-") else "plugin")
+            func_name = getattr(j.func, "__name__", "")
+            if func_name == "_fire_task_deadline":
+                kind = "task"
+                gid = None
+                uid = args[1] if len(args) > 1 else None
+                content = f"协作任务截止汇总 ({args[0]})" if args else "协作任务截止汇总"
+            else:
+                kind = (
+                    "cron"
+                    if j.id.startswith("cron-")
+                    else ("once" if j.id.startswith("remind-") else "plugin")
+                )
+                gid = args[0] if len(args) > 0 else None
+                uid = args[1] if len(args) > 1 else None
+                content = args[2] if len(args) > 2 else ""
             out.append(
                 {
                     "id": j.id,
@@ -369,9 +399,9 @@ class ReminderScheduler:
                     "trigger": _describe_trigger(j.trigger),
                     "next_run": nrt.strftime("%Y-%m-%d %H:%M:%S") if nrt else "",
                     "paused": self.scheduler.running and nrt is None,
-                    "group_id": args[0] if len(args) > 0 else None,
-                    "user_id": args[1] if len(args) > 1 else None,
-                    "content": args[2] if len(args) > 2 else "",
+                    "group_id": gid,
+                    "user_id": uid,
+                    "content": content,
                     "args": args,
                 }
             )

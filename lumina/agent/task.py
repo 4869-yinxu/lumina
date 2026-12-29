@@ -12,12 +12,14 @@ from lumina.tools.registry import Tool
 
 _client = None
 _task_store = None
+_timezone = "Asia/Shanghai"
 
 
-def _set_task_context(client, task_store):
-    global _client, _task_store
+def _set_task_context(client, task_store, timezone: str = "Asia/Shanghai"):
+    global _client, _task_store, _timezone
     _client = client
     _task_store = task_store
+    _timezone = timezone or "Asia/Shanghai"
 
 
 async def _fire_task_deadline(task_id: str, creator_id: str):
@@ -159,7 +161,8 @@ def create_task_tool(store: TaskStore, scheduler) -> Tool:
                 )
             except Exception:  # noqa: BLE001
                 pass
-        run_at = datetime.now(ZoneInfo("Asia/Shanghai")) + timedelta(seconds=deadline_seconds)
+        tz_name = getattr(scheduler, "timezone", None) or _timezone
+        run_at = datetime.now(ZoneInfo(str(tz_name))) + timedelta(seconds=deadline_seconds)
         scheduler.schedule_once(_fire_task_deadline, [tid, str(creator_id)], run_at)
         return {
             "created": True, "task_id": tid,

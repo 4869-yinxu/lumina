@@ -122,6 +122,16 @@
                 <v-chip size="x-small" :color="item.ok ? 'success' : 'warning'" variant="tonal">
                   {{ item.ok ? '已配置' : '未配置' }}
                 </v-chip>
+                <v-btn
+                  v-if="item.ok && item.secretKey"
+                  size="x-small"
+                  variant="text"
+                  color="error"
+                  class="ml-1"
+                  @click="clearSecret(item.secretKey, item.label)"
+                >
+                  清空
+                </v-btn>
               </template>
             </v-list-item>
           </v-list>
@@ -190,9 +200,9 @@ const system = ref({})
 const secretForm = ref({ deepseek_api_key: '', tavily_api_key: '', admin_password: '' })
 
 const secretItems = computed(() => [
-  { label: 'DeepSeek / 主模型 API Key', ok: secrets.value.has_deepseek_key },
-  { label: 'Tavily 联网搜索 Key', ok: secrets.value.has_tavily_key },
-  { label: '管理台登录密码', ok: secrets.value.has_admin_password },
+  { label: 'DeepSeek / 主模型 API Key', ok: secrets.value.has_deepseek_key, secretKey: 'deepseek_api_key' },
+  { label: 'Tavily 联网搜索 Key', ok: secrets.value.has_tavily_key, secretKey: 'tavily_api_key' },
+  { label: '管理台登录密码', ok: secrets.value.has_admin_password, secretKey: 'admin_password' },
   { label: 'OneBot HTTP Token', ok: secrets.value.has_snowluma_http_token },
   { label: 'OneBot WS Token', ok: secrets.value.has_snowluma_ws_token },
 ])
@@ -212,7 +222,13 @@ async function load() {
 async function save() {
   saving.value = true
   try {
-    await api.put('/config', { ...config.value, ...secretForm.value })
+    const payload = { ...config.value }
+    for (const [k, v] of Object.entries(secretForm.value)) {
+      if ((v || '').trim()) {
+        payload[k] = v.trim()
+      }
+    }
+    await api.put('/config', payload)
     secretForm.value = { deepseek_api_key: '', tavily_api_key: '', admin_password: '' }
     toast.success('配置已持久化并实时生效')
     await load()
@@ -220,6 +236,13 @@ async function save() {
   } finally {
     saving.value = false
   }
+}
+
+async function clearSecret(secretKey, label) {
+  await api.put('/config', { [secretKey]: '' })
+  toast.info(`已清空 ${label}`)
+  await load()
+  await app.fetchStatus()
 }
 
 onMounted(load)

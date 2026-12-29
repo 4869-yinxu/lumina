@@ -36,6 +36,7 @@ from lumina.agent.skills import (
     create_skill_tool,
     delete_skill_tool,
     list_skills_tool,
+    read_skill_tool,
 )
 from lumina.agent.task import (
     TaskStore,
@@ -68,6 +69,7 @@ from lumina.agent.reminders import (
 from lumina.agent.weather import get_weather_tool
 from lumina.agent.websearch import web_search_tool
 from lumina.config import get_settings
+from lumina.llm.embedding import EmbeddingClient
 from lumina.llm.provider_manager import ProviderManager, get_embedding_config, load_providers_config
 from lumina.memory.store import MemoryStore
 from lumina.mcp_client import McpClient, load_mcp_config, mcp_tool_to_agent_tool
@@ -136,6 +138,7 @@ async def main() -> None:
             "model": settings.deepseek_model,
         },
     )
+    state.provider = provider
     client = OneBotClient(
         http_url=settings.snowluma_http_url,
         ws_url=settings.snowluma_ws_url,
@@ -180,7 +183,11 @@ async def main() -> None:
     registry.add(revoke_permission_tool(permission_store))
     registry.add(set_risky_permission_tool(registry, allowlist_path, permission_store))
 
-    skill_store = SkillStore(str(data_dir / "skills.json"))
+    builtin_skills_dir = Path(__file__).parent.parent / "skills"
+    skill_store = SkillStore(
+        str(data_dir / "skills.json"),
+        skill_dirs=[str(builtin_skills_dir), str(data_dir / "skills")],
+    )
     if not any(s.get("name") == "发说说" for s in skill_store.list_skills()):
         skill_store.create(
             "发说说",
@@ -192,9 +199,10 @@ async def main() -> None:
     registry.add(list_skills_tool(skill_store))
     registry.add(create_skill_tool(skill_store))
     registry.add(delete_skill_tool(skill_store))
+    registry.add(read_skill_tool(skill_store))
 
     task_store = TaskStore(str(data_dir / "tasks.db"))
-    _set_task_context(client, task_store)
+    _set_task_context(client, task_store, timezone=settings.timezone)
     registry.add(create_task_tool(task_store, scheduler))
     registry.add(list_tasks_tool(task_store))
     registry.add(submit_task_result_tool(task_store))
@@ -217,15 +225,10 @@ async def main() -> None:
     registry.add(get_weather_tool())
     registry.add(search_tools_tool(registry))
 
-    # MCP servers：工具自动注入 registry（渐进披露，可用 search_tools 找到）
+    # MCP servers：支持 stdio / sse / streamable_http 多协议与群工作区隔离
     mcp_clients = []
     for scfg in load_mcp_config(settings.mcp_config):
-        mcp = McpClient(
-            scfg.get("name", ""),
-            scfg.get("command", ""),
-            scfg.get("args", []) or [],
-            scfg.get("env", {}) or {},
-        )
+        mcp = McpClient.from_config(scfg)
         try:
             await mcp.start()
             tools = await mcp.list_tools()
@@ -234,7 +237,7 @@ async def main() -> None:
                     mcp_tool_to_agent_tool(mcp, t, risk=scfg.get("risk", "safe"))
                 )
             mcp_clients.append(mcp)
-            logger.info("MCP %s: loaded %d tools", scfg.get("name"), len(tools))
+            logger.info("MCP %s (%s): loaded %d tools", mcp.name, mcp.transport, len(tools))
         except Exception as e:  # noqa: BLE001
             logger.warning("MCP %s start failed: %s", scfg.get("name"), e)
 
@@ -251,6 +254,7 @@ async def main() -> None:
         context={
             "client": client,
             "provider": provider,
+            "get_provider": lambda: state.provider,
             "scheduler": scheduler,
             "meme_store": meme_store,
             "stats": stats_store,
@@ -276,10 +280,11 @@ async def main() -> None:
     memory = MemoryStore(settings.db_path)
     emb = get_embedding_config(load_providers_config(settings.providers_config))
     retriever = (
-        ToolRetriever(emb[0], emb[1])
+        ToolRetriever(EmbeddingClient(emb[0], emb[1], api_key=emb[2]))
         if emb
         else ToolRetriever(settings.ollama_url, settings.embedding_model)
     )
+    registry.add_change_listener(retriever.mark_dirty)
     try:
         await retriever.build_index(registry.all_tools())
         logger.info("tool embedding index built: %d tools", len(registry.all_tools()))
@@ -290,6 +295,7 @@ async def main() -> None:
         persona_store=persona_store, permission_store=permission_store,
         skill_store=skill_store, task_store=task_store, router=retriever,
         meme_store=meme_store, profile_store=profile_store,
+        group_config=group_config,
     )
     _set_agent(agent)
     registry.add(run_batch_tool(agent))
@@ -312,6 +318,10 @@ async def main() -> None:
         if event is None:
             return
         if event.message_type == "group":
+            ws = group_config.get_workspace(event.group_id)
+            if not ws.enabled:
+                return
+            await agent.record_ambient(event)
             if should_ignore_group_message(
                 group_config, event, bot_id, int(payload.get("self_id") or 0)
             ):
@@ -319,6 +329,8 @@ async def main() -> None:
         stats_store.bump("messages")
         try:
             reply = await agent.handle_message(event)
+            if not reply or not reply.strip():
+                return
             if event.message_type == "group":
                 await client.call_action(
                     "send_group_msg",
@@ -335,6 +347,7 @@ async def main() -> None:
     state.settings = settings
     state.registry = registry
     state.provider = provider
+    state.retriever = retriever
     state.bot_id = bot_id
     state.scheduler = scheduler
     state.kb = kb
@@ -362,10 +375,20 @@ async def main() -> None:
     web_server = uvicorn.Server(
         uvicorn.Config(app, host="0.0.0.0", port=8081, log_level="warning")
     )
-    await asyncio.gather(
-        client.serve_ws(on_event),
-        web_server.serve(),
-    )
+    try:
+        await asyncio.gather(
+            client.serve_ws(on_event),
+            web_server.serve(),
+        )
+    finally:
+        for c in list(state.mcp_clients):
+            try:
+                await c.close()
+            except Exception:  # noqa: BLE001
+                pass
+        await memory.close()
+        await kb.close()
+        await client.aclose()
 
 
 if __name__ == "__main__":

@@ -216,3 +216,218 @@ async def test_web_api_flow(web_env):
         await client.delete("/api/logs", headers=headers)
         r = await client.get("/api/logs", headers=headers)
         assert r.json()["logs"] == []
+
+
+@pytest.mark.asyncio
+async def test_group_workspace_api(web_env):
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        r = await client.post("/api/login", json={"password": "secret"})
+        headers = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        # Invalid style_mode rejected
+        bad = await client.put(
+            "/api/groups/1139553374",
+            headers=headers,
+            json={"reply_mode": "mention_only", "style_mode": "invalid_style"},
+        )
+        assert bad.status_code == 400
+
+        # Full WorkspaceProfile save
+        payload = {
+            "enabled": True,
+            "reply_mode": "mention_only",
+            "style_mode": "assistant",
+            "provider_id": "antigravity",
+            "fallback_providers": ["glm"],
+            "enabled_mcp_servers": ["lark", "mineru"],
+            "enabled_skills": ["taojin-manual-lookup"],
+            "kb_namespaces": ["group:1139553374"],
+        }
+        r = await client.put("/api/groups/1139553374", headers=headers, json=payload)
+        assert r.status_code == 200
+        saved = r.json()
+        assert saved["style_mode"] == "assistant"
+        assert saved["provider_id"] == "antigravity"
+        assert saved["fallback_providers"] == ["glm"]
+        assert saved["enabled_mcp_servers"] == ["lark", "mineru"]
+        assert saved["enabled_skills"] == ["taojin-manual-lookup"]
+        assert saved["inject_memes"] is False
+
+        # Partial update preserves other workspace fields
+        r2 = await client.put("/api/groups/1139553374", headers=headers, json={"reply_mode": "all"})
+        assert r2.status_code == 200
+        r_list = await client.get("/api/groups", headers=headers)
+        g = r_list.json()["groups"]["1139553374"]
+        assert g["reply_mode"] == "all"
+        assert g["style_mode"] == "assistant"
+        assert g["provider_id"] == "antigravity"
+        assert g["enabled_mcp_servers"] == ["lark", "mineru"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_hot_reload_purges_tools_and_preserves_env_placeholders(web_env, monkeypatch):
+    monkeypatch.setenv("TEST_MINERU_SECRET", "plain-secret-never-write-to-disk")
+    state.mcp_config_path.write_text(
+        "servers:\n"
+        "  - name: mineru\n"
+        "    command: uvx\n"
+        "    args: [mineru-mcp]\n"
+        "    env:\n"
+        "      MINERU_API_KEY: ${TEST_MINERU_SECRET}\n",
+        encoding="utf-8",
+    )
+
+    async def fake_start(self):
+        self.session = object()
+
+    async def fake_close(self):
+        self.session = None
+
+    async def fake_list_tools(self):
+        return [
+            SimpleNamespace(
+                name="wiki_v2_space_getNode",
+                description="获取飞书知识库节点",
+                inputSchema={"properties": {"token": {"type": "string"}}, "required": ["token"]},
+            )
+        ]
+
+    monkeypatch.setattr("lumina.mcp_client.McpClient.start", fake_start)
+    monkeypatch.setattr("lumina.mcp_client.McpClient.close", fake_close)
+    monkeypatch.setattr("lumina.mcp_client.McpClient.list_tools", fake_list_tools)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        r = await client.post("/api/login", json={"password": "secret"})
+        headers = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        # Add HTTP MCP server with group scoping
+        add_res = await client.post(
+            "/api/mcp",
+            headers=headers,
+            json={
+                "name": "lark",
+                "transport": "streamable_http",
+                "url": "http://host.docker.internal:8790/mcp",
+                "groups": ["1139553374"],
+                "risk": "safe",
+            },
+        )
+        assert add_res.status_code == 200
+        assert add_res.json().get("ok") is True
+
+        # Raw ${ENV} placeholder preserved on disk!
+        disk_text = state.mcp_config_path.read_text(encoding="utf-8")
+        assert "${TEST_MINERU_SECRET}" in disk_text
+        assert "plain-secret-never-write-to-disk" not in disk_text
+
+        def _all_tool_names(resp_json: dict) -> set[str]:
+            names = set()
+            for items in (resp_json.get("categories") or {}).values():
+                for item in items:
+                    names.add(item["name"])
+            return names
+
+        t_res = await client.get("/api/tools", headers=headers)
+        assert "mcp_lark_wiki_v2_space_getNode" in _all_tool_names(t_res.json())
+
+        # Stop purges tools from registry
+        stop_res = await client.post("/api/mcp/lark/stop", headers=headers)
+        assert stop_res.status_code == 200
+        t_after_stop = await client.get("/api/tools", headers=headers)
+        assert "mcp_lark_wiki_v2_space_getNode" not in _all_tool_names(t_after_stop.json())
+
+        # Start re-registers tools with group scope
+        start_res = await client.post("/api/mcp/lark/start", headers=headers)
+        assert start_res.status_code == 200
+        t_after_start = await client.get("/api/tools", headers=headers)
+        assert "mcp_lark_wiki_v2_space_getNode" in _all_tool_names(t_after_start.json())
+        assert (
+            state.registry.get(
+                "mcp_lark_wiki_v2_space_getNode", context={"group_id": "715440651"}
+            )
+            is None
+        )
+        tool_obj = state.registry.get(
+            "mcp_lark_wiki_v2_space_getNode", context={"group_id": "1139553374"}
+        )
+        assert tool_obj is not None
+        assert tool_obj.allowed_groups == {"1139553374"}
+
+        # Delete stops & purges tools AND preserves ${ENV} on disk
+        del_res = await client.delete("/api/mcp/lark", headers=headers)
+        assert del_res.status_code == 200
+        t_after_del = await client.get("/api/tools", headers=headers)
+        assert "mcp_lark_wiki_v2_space_getNode" not in _all_tool_names(t_after_del.json())
+        disk_after_del = state.mcp_config_path.read_text(encoding="utf-8")
+        assert "${TEST_MINERU_SECRET}" in disk_after_del
+        assert "plain-secret-never-write-to-disk" not in disk_after_del
+
+
+@pytest.mark.asyncio
+async def test_config_empty_reset_and_password_token_invalidation(web_env):
+    state.settings.tavily_api_key = "tvly-existing-key"
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        r = await client.post("/api/login", json={"password": "secret"})
+        old_headers = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        # Empty string resets tavily_api_key
+        r_clear = await client.put("/api/config", headers=old_headers, json={"tavily_api_key": ""})
+        assert r_clear.status_code == 200
+        assert state.settings.tavily_api_key == ""
+        r_cfg = await client.get("/api/config", headers=old_headers)
+        assert r_cfg.json()["secrets"]["has_tavily_key"] is False
+
+        # Changing admin_password invalidates existing tokens
+        r_pw = await client.put("/api/config", headers=old_headers, json={"admin_password": "new-password-2"})
+        assert r_pw.status_code == 200
+        r_old = await client.get("/api/status", headers=old_headers)
+        assert r_old.status_code == 401
+
+        r_new_login = await client.post("/api/login", json={"password": "new-password-2"})
+        assert r_new_login.status_code == 200
+        new_headers = {"Authorization": f"Bearer {r_new_login.json()['token']}"}
+        assert (await client.get("/api/status", headers=new_headers)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_kb_delete_uses_delete_any_and_skills_reload_api(web_env, monkeypatch):
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        r = await client.post("/api/login", json={"password": "secret"})
+        headers = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        added = await client.post("/api/kb", headers=headers, json={"namespace": "ns_del", "text": "飞书手册条目"})
+        doc_id = added.json()["id"]
+
+        called_ids = []
+        orig_delete_any = state.kb.delete_any
+
+        async def spy_delete_any(did: int):
+            called_ids.append(did)
+            return await orig_delete_any(did)
+
+        monkeypatch.setattr(state.kb, "delete_any", spy_delete_any)
+        del_r = await client.delete(f"/api/kb/{doc_id}", headers=headers)
+        assert del_r.status_code == 200
+        assert called_ids == [doc_id]
+
+        # SKILL.md reload endpoint
+        skill_dir = web_env / "skills" / "taojin-manual-lookup"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: taojin-manual-lookup\ndescription: 淘金出海飞书知识库查询\ngroups: ['1139553374']\n---\n查询步骤",
+            encoding="utf-8",
+        )
+        state.skill.skill_dirs = [web_env / "skills"]
+        reload_r = await client.post("/api/skills/reload", headers=headers)
+        assert reload_r.status_code == 200
+        assert reload_r.json()["loaded"] == 1
+
+        skills_r = await client.get("/api/skills", headers=headers)
+        md_items = [s for s in skills_r.json()["skills"] if s.get("kind") == "skill_md"]
+        assert len(md_items) == 1
+        assert md_items[0]["name"] == "taojin-manual-lookup"
+

@@ -18,10 +18,12 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from lumina.agent.loop import ALWAYS_ON
 from lumina.llm.base import ChatMessage
-from lumina.llm.provider_manager import ProviderManager, _resolve
+from lumina.llm.embedding import EmbeddingClient
+from lumina.llm.provider_manager import _resolve
 from lumina.llm.openai_compat import OpenAICompatProvider
-from lumina.mcp_client import McpClient, load_mcp_config, mcp_tool_to_agent_tool
+from lumina.mcp_client import read_raw_mcp_config
 from lumina.onebot.events import MessageEvent
+from lumina.runtime import RuntimeContainer
 
 START_TIME = time.time()
 LOG_BUFFER: deque[str] = deque(maxlen=300)
@@ -45,36 +47,8 @@ def install_log_ring() -> None:
         logging.getLogger(name).addHandler(handler)
 
 
-class AppState:
-    def __init__(self):
-        self.bot_id = 0
-        self.settings = None
-        self.registry = None
-        self.provider = None
-        self.scheduler = None
-        self.kb = None
-        self.agent = None
-        self.memory = None
-        self.allowlist: set[str] = set()
-        self.allowlist_path = None
-        self.providers_path = None
-        self.persona = None
-        self.permission = None
-        self.skill = None
-        self.plugins = None
-        self.mcp_clients = []
-        self.mcp_config_path = None
-        self.task = None
-        self.meme = None
-        self.group_config = None
-        self.stats = None
-        self.client = None
-        self.tts = None
-        self.wechat = None
-        self.data_dir = None
-
-
-state = AppState()
+AppState = RuntimeContainer
+state = RuntimeContainer()
 app = FastAPI(title="lumina")
 
 
@@ -108,38 +82,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
 app.add_middleware(AuthMiddleware)
 
 
-def _env_defaults() -> dict:
-    s = state.settings
-    return {
-        "api_key": s.deepseek_api_key,
-        "base_url": s.deepseek_base_url,
-        "model": s.deepseek_model,
-    }
-
-
-def _rebuild_provider(cfg: dict):
-    new = ProviderManager.from_config(cfg, env_defaults=_env_defaults())
-    state.provider = new
-    if state.agent is not None:
-        state.agent.provider = new
-    return new
-
-
 def _save_providers(cfg: dict):
-    if state.providers_path:
-        state.providers_path.write_text(
-            yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8"
-        )
-    return _rebuild_provider(cfg)
+    return state.save_providers(cfg)
 
 
 def _load_cfg() -> dict:
-    try:
-        if state.providers_path and state.providers_path.exists():
-            return yaml.safe_load(state.providers_path.read_text(encoding="utf-8")) or {}
-    except Exception:  # noqa: BLE001
-        pass
-    return {"providers": []}
+    return state.load_providers_raw()
 
 
 # ------------------------------------------------------------------ auth/status
@@ -179,7 +127,7 @@ async def status():
         "tools_by_risk": by_risk,
         "always_on": sorted(ALWAYS_ON),
         "always_on_zh": [desc_map.get(n, n) for n in sorted(ALWAYS_ON)],
-        "allow_risky": sorted(state.allowlist),
+        "allow_risky": state.get_effective_allowlist(),
         "stats_today": state.stats.today() if state.stats else {"messages": 0, "posts": 0},
         "stats_history": stats_history,
         "counts": {
@@ -255,25 +203,9 @@ async def test_provider(pid: str):
     ptype = (target.get("type") or "chat").lower()
     try:
         if ptype == "embedding":
-            clean_base = base_url.rstrip("/")
-            if clean_base and not clean_base.endswith("/v1") and "11434" in clean_base:
-                import httpx
-
-                async with httpx.AsyncClient(timeout=15.0) as hc:
-                    r = await hc.post(
-                        f"{clean_base}/api/embed",
-                        json={"model": model, "input": "ping"},
-                    )
-                    r.raise_for_status()
-                    data = r.json() or {}
-                    embs = data.get("embeddings") or ([data["embedding"]] if "embedding" in data else [])
-                    dims = len(embs[0]) if embs else 0
-            else:
-                from openai import AsyncOpenAI
-
-                emb_client = AsyncOpenAI(api_key=api_key or "local", base_url=base_url)
-                er = await emb_client.embeddings.create(model=model, input="ping")
-                dims = len(er.data[0].embedding) if er.data else 0
+            emb_client = EmbeddingClient(base_url, model, api_key=api_key)
+            vecs = await emb_client.embed(["ping"])
+            dims = len(vecs[0]) if vecs else 0
             latency_ms = int((time.time() - t0) * 1000)
             return {"ok": True, "latency_ms": latency_ms, "dims": dims}
 
@@ -347,17 +279,8 @@ async def delete_provider(pid: str):
 @app.post("/api/allowlist")
 async def update_allowlist(req: Request):
     body = await req.json()
-    names = set(body.get("allow") or [])
-    state.allowlist = names
-    state.registry.set_allow_risky(names)
-    if state.allowlist_path:
-        try:
-            state.allowlist_path.write_text(json.dumps(sorted(names)), encoding="utf-8")
-        except Exception:  # noqa: BLE001
-            pass
-    if state.permission:
-        state.permission.record_audit("web-admin", "allowlist", "global", f"count={len(names)}")
-    return {"ok": True, "allow": sorted(names)}
+    sorted_allow = state.update_allowlist(set(body.get("allow") or []), actor="web-admin")
+    return {"ok": True, "allow": sorted_allow}
 
 
 # ---------------------------------------------------------------- conversations
@@ -524,11 +447,7 @@ async def kb_update(doc_id: int, req: Request):
 async def kb_delete(doc_id: int):
     if not state.kb:
         return {"error": "kb not ready"}
-    conn = await state.kb._conn()
-    await conn.execute("DELETE FROM kb_docs WHERE id=?", (doc_id,))
-    await conn.commit()
-    await conn.close()
-    return {"deleted": True, "id": doc_id}
+    return await state.kb.delete_any(doc_id)
 
 
 # ------------------------------------------------------------------------ chat
@@ -738,6 +657,14 @@ async def skills_list():
     return {"skills": []}
 
 
+@app.post("/api/skills/reload")
+async def skills_reload():
+    if not state.skill:
+        return JSONResponse({"error": "skill not ready"}, status_code=503)
+    loaded = state.skill.reload_dirs()
+    return {"ok": True, "loaded": loaded, "skills": state.skill.list_skills()}
+
+
 @app.post("/api/skills")
 async def skills_create(req: Request):
     body = await req.json()
@@ -791,15 +718,19 @@ async def plugin_stop(name: str):
 
 @app.get("/api/mcp")
 async def mcp_list():
-    servers = load_mcp_config(str(state.mcp_config_path) if state.mcp_config_path else "")
+    servers = read_raw_mcp_config(str(state.mcp_config_path) if state.mcp_config_path else "")
     loaded = {c.name for c in state.mcp_clients}
     return {
         "servers": [
             {
                 "name": s.get("name"),
-                "command": s.get("command"),
+                "transport": s.get("transport") or ("streamable_http" if s.get("url") else "stdio"),
+                "url": s.get("url", ""),
+                "command": s.get("command", ""),
                 "args": s.get("args", []),
                 "env_keys": list((s.get("env") or {}).keys()),
+                "groups": s.get("groups", []),
+                "risk": s.get("risk", "safe"),
                 "loaded": s.get("name") in loaded,
             }
             for s in servers
@@ -810,87 +741,48 @@ async def mcp_list():
 @app.post("/api/mcp")
 async def mcp_add(req: Request):
     body = await req.json()
-    name = body.get("name", "")
-    command = body.get("command", "")
-    args = body.get("args", []) or []
-    env = body.get("env", {}) or {}
-    # 追加到配置
-    if state.mcp_config_path:
-        import yaml as _yaml
-        servers = load_mcp_config(str(state.mcp_config_path))
-        servers = [s for s in servers if s.get("name") != name]
-        servers.append({"name": name, "command": command, "args": args, "env": env, "risk": "safe"})
-        state.mcp_config_path.write_text(
-            _yaml.safe_dump({"servers": servers}, allow_unicode=True, sort_keys=False),
-            encoding="utf-8",
-        )
-    # 热连接
-    client = McpClient(name, command, args, env)
+    name = str(body.get("name") or "").strip()
+    if not name:
+        return JSONResponse({"error": "MCP 名称不能为空"}, status_code=400)
     try:
-        await client.start()
-        for t in await client.list_tools():
-            state.registry.add(mcp_tool_to_agent_tool(client, t, risk="safe"))
-        state.mcp_clients.append(client)
-        return {"ok": True, "name": name}
+        return await state.start_mcp(body, persist=True)
     except Exception as e:  # noqa: BLE001
-        return {"error": str(e)}
+        return {"error": str(e), "name": name}
 
 
 @app.post("/api/mcp/{name}/stop")
 async def mcp_stop(name: str):
-    for c in state.mcp_clients:
-        if c.name == name:
-            await c.close()
-            state.mcp_clients.remove(c)
-            return {"stopped": True, "name": name}
+    stopped = await state.stop_mcp(name)
+    if stopped:
+        return {"stopped": True, "name": name}
     return {"error": f"MCP {name} 未运行"}
 
 
 @app.post("/api/mcp/{name}/start")
 async def mcp_start(name: str):
-    if any(c.name == name for c in state.mcp_clients):
-        return {"ok": True, "name": name, "already_running": True}
-    servers = load_mcp_config(str(state.mcp_config_path) if state.mcp_config_path else "")
-    target = next((s for s in servers if s.get("name") == name), None)
-    if not target:
-        return JSONResponse({"error": f"MCP {name} 不存在"}, status_code=404)
-    client = McpClient(
-        name,
-        target.get("command", ""),
-        target.get("args", []) or [],
-        target.get("env", {}) or {},
-    )
     try:
-        await client.start()
-        for t in await client.list_tools():
-            state.registry.add(mcp_tool_to_agent_tool(client, t, risk=target.get("risk", "safe")))
-        state.mcp_clients.append(client)
-        return {"ok": True, "name": name}
+        res = await state.start_mcp(name)
+        if res.get("not_found"):
+            return JSONResponse({"error": res["error"]}, status_code=404)
+        return res
     except Exception as e:  # noqa: BLE001
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
 @app.delete("/api/mcp/{name}")
 async def mcp_delete(name: str):
-    for c in list(state.mcp_clients):
-        if c.name == name:
-            await c.close()
-            state.mcp_clients.remove(c)
-    if state.mcp_config_path:
-        servers = load_mcp_config(str(state.mcp_config_path))
-        servers = [s for s in servers if s.get("name") != name]
-        state.mcp_config_path.write_text(
-            yaml.safe_dump({"servers": servers}, allow_unicode=True, sort_keys=False),
-            encoding="utf-8",
-        )
-    return {"deleted": True, "name": name}
+    return await state.delete_mcp(name)
 
 
 # ---------------------------------------------------------------- group & config
 @app.get("/api/groups")
 async def groups_list():
     if state.group_config:
-        return {"groups": state.group_config.data}
+        groups = {
+            gid: state.group_config.get_workspace(gid).to_dict()
+            for gid in state.group_config.data
+        }
+        return {"groups": groups}
     return {"groups": {}}
 
 
@@ -899,10 +791,11 @@ async def group_update(gid: str, req: Request):
     if not state.group_config:
         return JSONResponse({"error": "group_config not ready"}, status_code=503)
     body = await req.json()
-    mode = body.get("reply_mode", "mention_only")
-    if mode not in ("mention_only", "all"):
+    if "reply_mode" in body and body["reply_mode"] not in ("mention_only", "all"):
         return JSONResponse({"error": "reply_mode 只能是 mention_only 或 all"}, status_code=400)
-    return state.group_config.set_reply_mode(gid, mode)
+    if "style_mode" in body and body["style_mode"] not in ("casual", "assistant"):
+        return JSONResponse({"error": "style_mode 只能是 casual 或 assistant"}, status_code=400)
+    return state.group_config.update_workspace(gid, body)
 
 
 @app.delete("/api/groups/{gid}")
@@ -954,63 +847,7 @@ async def config_update(req: Request):
     if not state.settings:
         return JSONResponse({"error": "settings not ready"}, status_code=503)
     body = await req.json()
-    editable = (
-        "deepseek_model",
-        "deepseek_base_url",
-        "max_steps",
-        "timezone",
-        "ollama_url",
-        "embedding_model",
-        "snowluma_http_url",
-        "snowluma_ws_url",
-    )
-    secret_editable = ("deepseek_api_key", "tavily_api_key", "admin_password")
-
-    data_dir = state.data_dir or Path(state.settings.db_path).parent
-    cfg_file = data_dir / "runtime_config.json"
-    saved = {}
-    if cfg_file.exists():
-        try:
-            saved = json.loads(cfg_file.read_text(encoding="utf-8")) or {}
-        except Exception:  # noqa: BLE001
-            saved = {}
-
-    for k in editable:
-        if k in body and body[k] is not None:
-            val = int(body[k]) if k == "max_steps" else str(body[k])
-            setattr(state.settings, k, val)
-            saved[k] = val
-
-    for k in secret_editable:
-        val = (body.get(k) or "").strip() if isinstance(body.get(k), str) else ""
-        if val:
-            setattr(state.settings, k, val)
-            saved[k] = val
-
-    cfg_file.parent.mkdir(parents=True, exist_ok=True)
-    cfg_file.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    # Apply live changes to runtime services
-    if state.provider is not None:
-        _rebuild_provider(_load_cfg())
-    if state.client is not None and "snowluma_http_url" in body:
-        import httpx as _httpx
-        new_http = str(state.settings.snowluma_http_url).rstrip("/")
-        if new_http != state.client.http_url:
-            state.client.http_url = new_http
-            try:
-                await state.client._http.aclose()
-            except Exception:  # noqa: BLE001
-                pass
-            state.client._http = _httpx.AsyncClient(base_url=new_http, timeout=30.0)
-        state.client.ws_url = state.settings.snowluma_ws_url
-    if state.scheduler is not None and "timezone" in body:
-        state.scheduler.timezone = state.settings.timezone
-    if state.registry is not None and (body.get("tavily_api_key") or "").strip():
-        from lumina.agent.websearch import web_search_tool
-        state.registry.add(web_search_tool(state.settings.tavily_api_key))
-
-    return {"ok": True, "persisted": True}
+    return await state.update_runtime_config(body, auth_tokens=AUTH_TOKENS)
 
 
 # ------------------------------------------------------------------ voice tts

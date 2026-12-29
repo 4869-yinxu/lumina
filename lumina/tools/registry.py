@@ -25,7 +25,11 @@ class Tool:
     category: str = ""
     run_func: Callable[[dict, dict], Awaitable[dict]] | None = None
     action_name: str | None = None
-    source: str = "local"  # local / remote（SnowLuma 动作，可能失败）/ mcp（外部进程）
+    source: str = "local"  # local / remote（SnowLuma 动作）/ mcp（外部进程）
+    allowed_groups: set[str] | None = None
+    mcp_server: str | None = None
+    plugin_name: str | None = None
+    enabled: bool = True
 
     def to_openai(self) -> dict:
         prefix = {
@@ -67,18 +71,69 @@ class ToolRegistry:
         permission_store=None,
     ):
         self._by_name: dict[str, Tool] = {}
-        self._allow_risky = allow_risky or set()
+        self._allow_risky = set(allow_risky or set())
         self._permission_store = permission_store
+        self._listeners: list[Callable[[], None]] = []
         for a in actions:
             if a.risk == "forbidden":
                 continue
             self._by_name[a.name] = action_to_tool(a)
+
+    def add_change_listener(self, cb: Callable[[], None]) -> None:
+        self._listeners.append(cb)
+
+    def _notify_changed(self) -> None:
+        for cb in list(self._listeners):
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                pass
 
     def set_permission_store(self, store) -> None:
         self._permission_store = store
 
     def add(self, tool: Tool) -> None:
         self._by_name[tool.name] = tool
+        self._notify_changed()
+
+    def remove(self, name: str) -> bool:
+        removed = self._by_name.pop(name, None) is not None
+        if removed:
+            self._notify_changed()
+        return removed
+
+    def remove_by_mcp(self, server_name: str) -> int:
+        prefix = f"mcp_{server_name}_"
+        targets = [
+            name
+            for name, t in self._by_name.items()
+            if t.mcp_server == server_name or name.startswith(prefix)
+        ]
+        for name in targets:
+            self._by_name.pop(name, None)
+        if targets:
+            self._notify_changed()
+        return len(targets)
+
+    def remove_by_plugin(self, plugin_name: str) -> int:
+        targets = [
+            name for name, t in self._by_name.items() if t.plugin_name == plugin_name
+        ]
+        for name in targets:
+            self._by_name.pop(name, None)
+        if targets:
+            self._notify_changed()
+        return len(targets)
+
+    def set_plugin_enabled(self, plugin_name: str, enabled: bool) -> int:
+        count = 0
+        for t in self._by_name.values():
+            if t.plugin_name == plugin_name and t.enabled != enabled:
+                t.enabled = enabled
+                count += 1
+        if count:
+            self._notify_changed()
+        return count
 
     def set_allow_risky(self, names: set[str]) -> None:
         self._allow_risky = set(names)
@@ -86,9 +141,31 @@ class ToolRegistry:
     def get_allow_risky(self) -> set[str]:
         return set(self._allow_risky)
 
+    def _within_workspace_scope(self, tool: Tool, context: dict | None) -> bool:
+        if not tool.enabled:
+            return False
+        if tool.allowed_groups:
+            if not context:
+                return False
+            gid = str(
+                context.get("group_id")
+                or context.get("workspace_group_id")
+                or ""
+            )
+            if gid not in tool.allowed_groups:
+                return False
+        if context is not None and tool.mcp_server:
+            ws_mcps = context.get("workspace_mcp_servers")
+            if ws_mcps is not None and tool.mcp_server not in ws_mcps:
+                return False
+        return True
+
     def _enabled(
         self, tool: Tool, level: str = "developer", context: dict | None = None
     ) -> bool:
+        # 群工作区边界优先于用户等级（防止专属业务 MCP 如 lark 跨群泄露，哪怕发言者是 developer）
+        if not self._within_workspace_scope(tool, context):
+            return False
         if self._permission_store is not None and context is not None:
             return self._permission_store.check_tool_acl(
                 tool.name,
@@ -112,14 +189,17 @@ class ToolRegistry:
     def all_tools(self) -> list[Tool]:
         return list(self._by_name.values())
 
+    def enabled_tools(
+        self, level: str = "developer", context: dict | None = None
+    ) -> list[Tool]:
+        return [
+            t for t in self._by_name.values() if self._enabled(t, level, context)
+        ]
+
     def openai_tools(
         self, level: str = "developer", context: dict | None = None
     ) -> list[dict]:
-        return [
-            t.to_openai()
-            for t in self._by_name.values()
-            if self._enabled(t, level, context)
-        ]
+        return [t.to_openai() for t in self.enabled_tools(level, context)]
 
     def openai_tools_for(
         self, names: set[str], level: str = "developer", context: dict | None = None
@@ -140,9 +220,7 @@ class ToolRegistry:
         q = (query or "").strip().lower()
         cat = (category or "").strip()
         out = []
-        for t in self._by_name.values():
-            if not self._enabled(t, level, context):
-                continue
+        for t in self.enabled_tools(level, context):
             if cat and t.category != cat:
                 continue
             if q and q not in t.name.lower() and q not in t.description.lower():

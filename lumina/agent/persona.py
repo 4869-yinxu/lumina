@@ -107,14 +107,22 @@ class PersonaStore:
         self._save()
         return {"unbound": True, "scope": scope, "target": str(target or "")}
 
-    def resolve(self, group_id, user_id) -> str | None:
+    def resolve(
+        self, group_id, user_id, *, prefer_group: bool = False
+    ) -> str | None:
         personas = self.data["personas"]
         b = self.data["bindings"]
         pid = None
-        if user_id:
-            pid = b["users"].get(str(user_id))
-        if not pid and group_id:
-            pid = b["groups"].get(str(group_id))
+        if prefer_group:
+            if group_id:
+                pid = b["groups"].get(str(group_id))
+            if not pid and user_id:
+                pid = b["users"].get(str(user_id))
+        else:
+            if user_id:
+                pid = b["users"].get(str(user_id))
+            if not pid and group_id:
+                pid = b["groups"].get(str(group_id))
         if not pid:
             pid = b["global"]
         if pid and pid in personas:

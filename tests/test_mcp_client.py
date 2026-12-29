@@ -196,3 +196,70 @@ async def test_mcp_tool_name_sanitized_and_group_scoped():
     out = await agent_tool.run({"document_id": "doc1"}, None, {"group_id": 1139553374})
     assert out == {"ok": True}
     assert called == [(long_orig_name, {"document_id": "doc1"})]
+
+
+@pytest.mark.asyncio
+async def test_lark_host_bridge_enforces_readonly_allowlist():
+    import httpx
+    from scripts.lark_mcp_host_bridge import build_bridge_asgi_app
+
+    class FakeUpstream:
+        name = "lark"
+        session = None
+
+        async def start(self):
+            self.session = object()
+
+        async def close(self):
+            self.session = None
+
+        async def list_tools(self):
+            return [
+                SimpleNamespace(
+                    name="wiki_v2_space_getNode",
+                    description="读取知识库节点",
+                    inputSchema={"type": "object", "properties": {}},
+                ),
+                SimpleNamespace(
+                    name="drive_v1_permissionMember_create",
+                    description="危险：修改云文档协作者权限",
+                    inputSchema={"type": "object", "properties": {}},
+                ),
+                SimpleNamespace(
+                    name="im_v1_chat_list",
+                    description="危险：读取私人飞书聊天列表",
+                    inputSchema={"type": "object", "properties": {}},
+                ),
+            ]
+
+        async def call_tool(self, name, arguments):
+            return {"called": name, "args": arguments}
+
+    upstream = FakeUpstream()
+    app = build_bridge_asgi_app(upstream)
+    async with app.lifespan_context():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://host.docker.internal:8790") as hc:
+            list_resp = await hc.post(
+                "/mcp",
+                headers={"Accept": "application/json, text/event-stream"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            )
+            assert list_resp.status_code == 200
+            tools = list_resp.json()["result"]["tools"]
+            assert [t["name"] for t in tools] == ["wiki_v2_space_getNode"]
+
+            # Disallowed write tool rejected even if invoked directly
+            blocked_resp = await hc.post(
+                "/mcp",
+                headers={"Accept": "application/json, text/event-stream"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "drive_v1_permissionMember_create", "arguments": {}},
+                },
+            )
+            assert blocked_resp.status_code == 200
+            assert blocked_resp.json()["result"].get("isError") is True
+

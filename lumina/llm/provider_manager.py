@@ -42,6 +42,61 @@ def get_embedding_config(cfg: dict | None) -> tuple[str, str, str] | None:
     return None
 
 
+def _has_image_parts(messages: list[ChatMessage]) -> bool:
+    for m in messages:
+        if isinstance(m.content, list):
+            for part in m.content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    return True
+    return False
+
+
+def _build_ocr_messages(messages: list[ChatMessage]) -> list[ChatMessage]:
+    for m in reversed(messages):
+        if isinstance(m.content, list):
+            img_parts = [
+                p for p in m.content if isinstance(p, dict) and p.get("type") == "image_url"
+            ]
+            if img_parts:
+                return [
+                    ChatMessage(
+                        role="user",
+                        content=[
+                            {
+                                "type": "text",
+                                "text": "请准确识别并完整提取图片中的所有文字、报错提示、按钮状态与关键信息，直接输出识别结果。",
+                            },
+                            *img_parts,
+                        ],
+                    )
+                ]
+    return messages
+
+
+def _inject_vision_caption(messages: list[ChatMessage], caption: str) -> None:
+    for idx in range(len(messages) - 1, -1, -1):
+        m = messages[idx]
+        if isinstance(m.content, list):
+            texts = [
+                str(p.get("text", ""))
+                for p in m.content
+                if isinstance(p, dict) and p.get("type") == "text" and p.get("text")
+            ]
+            base = "\n".join(texts).strip()
+            enriched = (
+                f"{base}\n【图片视觉识别内容】\n{caption}".strip()
+                if base
+                else f"【图片视觉识别内容】\n{caption}"
+            )
+            messages[idx] = ChatMessage(
+                role=m.role,
+                content=enriched,
+                tool_calls=m.tool_calls,
+                tool_call_id=m.tool_call_id,
+            )
+            break
+
+
 class ProviderManager(LLMProvider):
     def __init__(
         self,
@@ -87,6 +142,14 @@ class ProviderManager(LLMProvider):
                         vision_first.append(pid)
             others = [pid for pid in raw if pid not in vision_first]
             raw = vision_first + others
+        else:
+            non_vision_only = [
+                pid
+                for pid in raw
+                if getattr(self.providers[pid], "provider_type", "chat") != "vision"
+            ]
+            if non_vision_only:
+                raw = non_vision_only
         return raw
 
     async def complete(
@@ -114,17 +177,37 @@ class ProviderManager(LLMProvider):
             earliest = min(candidates, key=lambda pid: self._cooldown_until.get(pid, 0.0))
             active = [earliest]
 
+        work_messages = list(messages)
         last_err: Exception | None = None
-        for pid in active:
+        for idx, pid in enumerate(active):
+            prov = self.providers[pid]
+            ptype = getattr(prov, "provider_type", "chat")
+            has_chat_after = any(
+                getattr(self.providers[nxt], "provider_type", "chat") in ("chat", "multimodal")
+                for nxt in active[idx + 1 :]
+            )
             try:
-                resp = await self.providers[pid].complete(messages, tools, max_tokens)
+                if ptype == "vision" and _has_image_parts(work_messages) and (tools or has_chat_after):
+                    ocr_resp = await prov.complete(_build_ocr_messages(work_messages), [], min(max_tokens, 1024))
+                    self._cooldown_until.pop(pid, None)
+                    caption = (ocr_resp.message.content or "").strip()
+                    if caption:
+                        _inject_vision_caption(work_messages, caption)
+                    if has_chat_after:
+                        continue
+                    return ocr_resp
+
+                resp = await prov.complete(work_messages, tools, max_tokens)
                 self._cooldown_until.pop(pid, None)
                 return resp
             except Exception as e:  # noqa: BLE001
                 last_err = e
-                if self.cooldown_seconds > 0:
+                status_code = getattr(e, "status_code", None)
+                if self.cooldown_seconds > 0 and status_code != 400:
                     self._cooldown_until[pid] = time.monotonic() + self.cooldown_seconds
-                logger.warning("provider '%s' failed (cooldown %.0fs): %s", pid, self.cooldown_seconds, e)
+                    logger.warning("provider '%s' failed (cooldown %.0fs): %s", pid, self.cooldown_seconds, e)
+                else:
+                    logger.warning("provider '%s' failed (no cooldown, status=%s): %s", pid, status_code, e)
         if last_err is not None:
             raise last_err
         raise RuntimeError("no LLM provider available")

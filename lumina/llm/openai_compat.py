@@ -25,8 +25,30 @@ class OpenAICompatProvider(LLMProvider):
             timeout=timeout,
         )
 
+    @staticmethod
+    def flatten_multimodal_content(content: str | list) -> str:
+        if not isinstance(content, list):
+            return content or ""
+        texts: list[str] = []
+        img_count = 0
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text" and part.get("text"):
+                texts.append(str(part["text"]))
+            elif part.get("type") == "image_url":
+                img_count += 1
+        joined = "\n".join(texts).strip()
+        if img_count and "【图片视觉识别内容】" not in joined:
+            note = f"[附带 {img_count} 张图片]"
+            joined = f"{joined}\n{note}".strip() if joined else note
+        return joined
+
     def _to_openai(self, m: ChatMessage) -> dict:
-        msg: dict = {"role": m.role, "content": m.content}
+        content = m.content
+        if isinstance(content, list) and self.provider_type == "chat":
+            content = self.flatten_multimodal_content(content)
+        msg: dict = {"role": m.role, "content": content}
         if m.tool_calls:
             msg["tool_calls"] = [
                 {

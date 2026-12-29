@@ -111,3 +111,21 @@ async def test_embedding_client_openai_and_ollama_protocols(monkeypatch):
     vecs2 = await ollama_emb.embed(["你好"])
     assert vecs2 == [[0.5, 0.6]]
     assert captured[1][0] == "http://host.docker.internal:11434/api/embed"
+
+
+def test_chat_only_provider_flattens_multimodal_list_content():
+    chat_p = OpenAICompatProvider("k", "https://open.bigmodel.cn/api/paas/v4", "glm-4-flash", provider_type="chat")
+    mm_p = OpenAICompatProvider("k", "http://host.docker.internal:8045/v1", "claude-sonnet-5-5-low", provider_type="multimodal")
+    m = ChatMessage(
+        role="user",
+        content=[
+            {"type": "text", "text": "[4869] 这个怎么处理"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+        ],
+    )
+    chat_payload = chat_p._to_openai(m)
+    assert isinstance(chat_payload["content"], str)
+    assert "[4869] 这个怎么处理" in chat_payload["content"]
+
+    mm_payload = mm_p._to_openai(m)
+    assert isinstance(mm_payload["content"], list)

@@ -348,6 +348,20 @@ async def main() -> None:
                 )
         except Exception as e:  # noqa: BLE001
             logger.exception("handle message failed: %s", e)
+            err_hint = "抱歉，当前模型或外部服务暂时响应异常，请稍后再试。"
+            try:
+                if event.message_type == "group":
+                    await client.call_action(
+                        "send_group_msg",
+                        {"group_id": event.group_id, "message": err_hint},
+                    )
+                else:
+                    await client.call_action(
+                        "send_private_msg",
+                        {"user_id": event.user_id, "message": err_hint},
+                    )
+            except Exception:  # noqa: BLE001
+                pass
 
     state.settings = settings
     state.registry = registry

@@ -157,6 +157,74 @@ async def test_require_vision_never_escapes_explicit_fallback_override():
     assert ag_p.calls == 1
 
 
+@pytest.mark.asyncio
+async def test_chat_fallback_uses_vision_helper_ocr_and_400_skips_cooldown():
+    from lumina.llm.base import ChatResponse
+
+    class Bad400Provider:
+        provider_type = "multimodal"
+
+        def __init__(self):
+            self.calls = 0
+
+        async def complete(self, messages, tools, max_tokens=2048):
+            self.calls += 1
+            err = RuntimeError("400 bad payload")
+            err.status_code = 400
+            raise err
+
+    class VisionOcrProvider:
+        provider_type = "vision"
+
+        def __init__(self):
+            self.calls = 0
+
+        async def complete(self, messages, tools, max_tokens=2048):
+            self.calls += 1
+            return ChatResponse(ChatMessage("assistant", "截图报错：该主体已入驻，请更换手机号"), "stop")
+
+    class ChatToolProvider:
+        provider_type = "chat"
+
+        def __init__(self):
+            self.seen_messages = None
+
+        async def complete(self, messages, tools, max_tokens=2048):
+            self.seen_messages = messages
+            return ChatResponse(ChatMessage("assistant", "请按FAQ手册处理主体已入驻"), "stop")
+
+    bad400 = Bad400Provider()
+    v_ocr = VisionOcrProvider()
+    glm_chat = ChatToolProvider()
+    m = ProviderManager(
+        {"bad": bad400, "glm-vision": v_ocr, "glm": glm_chat},
+        default="glm",
+        fallback=[],
+        cooldown_seconds=60.0,
+    )
+    mm_msg = ChatMessage(
+        "user",
+        [
+            {"type": "text", "text": "这个怎么处理"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+        ],
+    )
+    resp = await m.complete(
+        [mm_msg],
+        [],
+        preferred="bad",
+        fallback_override=["glm-vision", "glm"],
+        require_vision=True,
+    )
+    assert resp.message.content == "请按FAQ手册处理主体已入驻"
+    # 1. 400 payload error must NOT put 'bad' into 60s outage cooldown
+    assert "bad" not in m._cooldown_until
+    # 2. Text-only 'glm' received plain-text string enriched with glm-vision OCR!
+    assert v_ocr.calls == 1
+    assert isinstance(glm_chat.seen_messages[-1].content, str)
+    assert "该主体已入驻" in glm_chat.seen_messages[-1].content
+
+
 def test_get_embedding_config_returns_api_key(monkeypatch):
     from lumina.llm.provider_manager import get_embedding_config
 

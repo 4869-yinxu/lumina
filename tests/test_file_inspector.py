@@ -67,7 +67,22 @@ async def test_inspect_file_blocks_private_loopback_ssrf():
         "http://127.0.0.1:8081/api/config",
         "http://localhost:8790/mcp",
         "http://169.254.169.254/latest/meta-data/",
+        "http://192.168.1.1/admin",
+        "http://198.18.0.1/direct-fake-ip-literal",
         "file:///etc/passwd",
     ]:
         res = await tool.run({"url": bad_url}, None, {})
         assert "error" in res
+
+
+def test_validate_public_url_allows_clash_fake_ip_for_public_domain(monkeypatch):
+    from lumina.agent.file_inspector import _validate_public_url
+
+    # Public domain resolved via Clash Fake-IP DNS (198.18.0.0/15) must be allowed
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda host, port: [(2, 1, 6, "", ("198.18.0.55", port))],
+    )
+    assert _validate_public_url("https://njc-download.ftn.qq.com/ftn_handler/abc") is None
+    # Literal IP in 198.18.0.0/15 without a public domain is still blocked
+    assert _validate_public_url("http://198.18.0.55/admin") is not None

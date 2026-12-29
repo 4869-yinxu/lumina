@@ -44,6 +44,35 @@ _BLOCKED_HOSTS = {
 }
 
 
+_CLASH_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_LAN_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, is_literal_ip_host: bool) -> bool:
+    if (
+        ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+    ):
+        return True
+    if any(ip_obj in net for net in _LAN_NETS):
+        return True
+    # macOS / Docker Clash TUN Fake-IP DNS assigns 198.18.0.0/15 to public domains;
+    # allow it ONLY when the URL host is a real public domain name, never a literal IP.
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CLASH_FAKE_IP_NET:
+        return is_literal_ip_host
+    if ip_obj.is_private or ip_obj.is_reserved:
+        return True
+    return False
+
+
 def _validate_public_url(url: str) -> str | None:
     try:
         parsed = urllib.parse.urlparse(url)
@@ -54,8 +83,16 @@ def _validate_public_url(url: str) -> str | None:
     host = (parsed.hostname or "").strip().lower()
     if not host:
         return "URL 缺少主机名"
-    if host in _BLOCKED_HOSTS or host.endswith(".local") or host.endswith(".internal"):
+    if host in _BLOCKED_HOSTS or host.endswith(".local") or host.endswith(".internal") or "." not in host:
         return f"安全策略拒绝访问内网/宿主机地址: {host}"
+    is_literal_ip = False
+    try:
+        lit_ip = ipaddress.ip_address(host)
+        is_literal_ip = True
+        if _is_forbidden_ip(lit_ip, is_literal_ip_host=True):
+            return f"安全策略拒绝访问私有/回环 IP: {host}"
+    except ValueError:
+        pass
     try:
         infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
     except socket.gaierror as e:
@@ -66,14 +103,7 @@ def _validate_public_url(url: str) -> str | None:
             ip_obj = ipaddress.ip_address(ip_str)
         except ValueError:
             continue
-        if (
-            ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_multicast
-            or ip_obj.is_reserved
-            or ip_obj.is_unspecified
-        ):
+        if _is_forbidden_ip(ip_obj, is_literal_ip_host=is_literal_ip):
             return f"安全策略拒绝访问私有/回环 IP: {ip_str}"
     return None
 

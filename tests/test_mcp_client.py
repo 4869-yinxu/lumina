@@ -351,3 +351,39 @@ async def test_concurrent_call_tool_reconnects_only_once(monkeypatch):
     assert state["starts"] == 2
     await client.close()
 
+
+@pytest.mark.asyncio
+async def test_streamable_http_supports_mcp_v2_streamable_http_client_api(monkeypatch):
+    import contextlib
+    import types as pytypes
+
+    captured = {}
+
+    @contextlib.asynccontextmanager
+    async def fake_create_http_client(headers=None, **kwargs):
+        captured["headers"] = headers
+        yield "fake_httpx_client"
+
+    @contextlib.asynccontextmanager
+    async def fake_streamable_http_client(url, *, http_client=None, **kwargs):
+        captured["url"] = url
+        captured["http_client"] = http_client
+        yield ("r_v2", "w_v2")
+
+    fake_mod = pytypes.ModuleType("mcp.client.streamable_http")
+    fake_mod.create_mcp_http_client = fake_create_http_client
+    fake_mod.streamable_http_client = fake_streamable_http_client
+    monkeypatch.setitem(sys.modules, "mcp.client.streamable_http", fake_mod)
+
+    client = McpClient(
+        "lark",
+        transport="streamable_http",
+        url="http://host.docker.internal:8790/mcp",
+        headers={"Authorization": "Bearer secret"},
+    )
+    async with contextlib.AsyncExitStack() as stack:
+        r, w = await client._open_transport(stack)
+        assert (r, w) == ("r_v2", "w_v2")
+        assert captured["headers"] == {"Authorization": "Bearer secret"}
+        assert captured["http_client"] == "fake_httpx_client"
+

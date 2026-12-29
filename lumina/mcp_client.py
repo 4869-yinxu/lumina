@@ -83,11 +83,23 @@ class McpClient:
     async def _open_transport(self, stack: contextlib.AsyncExitStack) -> tuple[Any, Any]:
         t = self.transport
         if t in ("streamable_http", "streamable", "http"):
-            from mcp.client.streamable_http import streamablehttp_client
+            import importlib
 
-            res = await stack.enter_async_context(
-                streamablehttp_client(self.url, headers=self.headers or None)
-            )
+            sh = importlib.import_module("mcp.client.streamable_http")
+
+            if hasattr(sh, "streamable_http_client"):
+                http_client = None
+                if self.headers and hasattr(sh, "create_mcp_http_client"):
+                    http_client = await stack.enter_async_context(
+                        sh.create_mcp_http_client(headers=self.headers)
+                    )
+                res = await stack.enter_async_context(
+                    sh.streamable_http_client(self.url, http_client=http_client)
+                )
+            else:
+                res = await stack.enter_async_context(
+                    sh.streamablehttp_client(self.url, headers=self.headers or None)
+                )
             return res[0], res[1]
         if t == "sse":
             from mcp.client.sse import sse_client

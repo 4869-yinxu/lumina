@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     allow_risky: Annotated[list[str], NoDecode] = []
     default_developers: Annotated[list[str], NoDecode] = []
     max_steps: int = 12
+    max_tool_result_chars: int = 80000
     db_path: str = "data/lumina.db"
 
     @field_validator("allow_risky", "default_developers", mode="before")

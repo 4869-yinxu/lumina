@@ -458,3 +458,36 @@ async def test_disabled_plugin_persisted_jobs_paused_on_sync_jobs(tmp_path):
         assert job.next_run_time is None  # paused!
     finally:
         sched.scheduler.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_long_tool_result_not_truncated_at_4000_chars(tmp_path):
+    from lumina.tools.registry import Tool
+
+    long_doc = "章节头\n" + ("手册正文填充" * 2000) + "\n章节尾_类目自动纠正处理指引"
+
+    async def read_long_doc(args, ctx):
+        return {"content": long_doc}
+
+    reg = ToolRegistry([])
+    reg.add(
+        Tool(
+            name="get_weather",
+            description="读取长文档",
+            parameters={"type": "object", "properties": {}},
+            run_func=read_long_doc,
+        )
+    )
+    provider = FakeProvider([
+        ChatResponse(
+            ChatMessage("assistant", "", tool_calls=[ToolCall("c1", "get_weather", {})]),
+            "tool_calls",
+        ),
+        ChatResponse(ChatMessage("assistant", "已读到章节尾"), "stop"),
+    ])
+    settings = make_settings(tmp_path)
+    agent = Agent(provider, reg, FakeClient({}), MemoryStore(settings.db_path), settings)
+    await agent.handle_message(MessageEvent("private", 111, None, [], "查手册", 1))
+    tool_msgs = [m for m in provider.messages if m.role == "tool"]
+    assert len(tool_msgs) == 1
+    assert "章节尾_类目自动纠正处理指引" in tool_msgs[0].content

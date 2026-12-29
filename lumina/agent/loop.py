@@ -462,10 +462,11 @@ class Agent:
                     for m in result.get("matches", []):
                         disclosed.add(m["name"])
                     tools = self.registry.openai_tools_for(disclosed, level, context)
+                tool_limit = int(getattr(self.settings, "max_tool_result_chars", 80000) or 80000)
                 messages.append(
                     ChatMessage(
                         role="tool",
-                        content=json.dumps(result, ensure_ascii=False)[:4000],
+                        content=json.dumps(result, ensure_ascii=False)[:tool_limit],
                         tool_call_id=tc.id,
                     )
                 )

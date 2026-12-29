@@ -167,6 +167,38 @@ class SkillStore:
             )
         return out
 
+    def pinned_prompts_for_group(
+        self,
+        group_id: int | str | None,
+        enabled_skills: list[str] | None = None,
+        *,
+        max_inline_ref_chars: int = 3500,
+    ) -> list[str]:
+        """当群工作区显式绑定了少量核心专属技能（1..3 个）时，直接预载其 SKILL.md 与紧凑参考细则，消除多轮 read_skill 延迟与漏调。"""
+        if not isinstance(enabled_skills, list) or not (1 <= len(enabled_skills) <= 3):
+            return []
+        prompts: list[str] = []
+        for sname in enabled_skills:
+            s = self._md_skills.get(sname)
+            if not s or not self._allowed_in_group(
+                s["name"], s["groups"], group_id, enabled_skills
+            ):
+                continue
+            block = f"【本群专属作业规范：{s['display_name']} ({s['name']})】\n{s['body']}"
+            skill_root = Path(s["dir"]).resolve()
+            for ref in s.get("references") or []:
+                ref_path = (skill_root / ref).resolve()
+                if not ref_path.is_relative_to(skill_root) or not ref_path.is_file():
+                    continue
+                try:
+                    ref_txt = ref_path.read_text(encoding="utf-8").strip()
+                except Exception:  # noqa: BLE001
+                    continue
+                if 0 < len(ref_txt) <= max_inline_ref_chars:
+                    block += f"\n\n[附属参考 {ref}]\n{ref_txt}"
+            prompts.append(block)
+        return prompts
+
     def read_skill_content(
         self,
         name: str,

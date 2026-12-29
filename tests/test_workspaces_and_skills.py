@@ -144,6 +144,13 @@ async def test_skill_md_progressive_disclosure_scoping_and_traversal_guard(tmp_p
     )
     assert "error" in denied_json
 
+    # Pinned workspace skills (1..3 explicit enabled_skills) preload SKILL.md + compact references
+    pinned = store.pinned_prompts_for_group(1139553374, enabled_skills=["taojin-manual-lookup"])
+    assert len(pinned) == 1
+    assert "淘金出海手册正文" in pinned[0]
+    assert "Qwv6wg5cNiGD9akAzaBcFXF3nEM" in pinned[0]
+    assert store.pinned_prompts_for_group(715440651, enabled_skills=None) == []
+
 
 @pytest.mark.asyncio
 async def test_tool_retriever_select_from_pre_filtered_candidates():

@@ -633,25 +633,39 @@ class Agent:
             "style_mode": workspace.style_mode,
         }
 
-        skill_prompts = (
-            [
-                s["prompt"]
-                for s in self.skill_store.match(
-                    clean_text,
-                    group_id=event.group_id,
-                    enabled_skills=workspace.enabled_skills,
-                    style_mode=workspace.style_mode,
-                )
-            ]
-            if self.skill_store
-            else []
-        )
-        skill_catalog = (
-            self.skill_store.catalog_for_group(
+        pinned_md_prompts = (
+            self.skill_store.pinned_prompts_for_group(
                 event.group_id, enabled_skills=workspace.enabled_skills
             )
-            if (self.skill_store and hasattr(self.skill_store, "catalog_for_group"))
+            if (self.skill_store and hasattr(self.skill_store, "pinned_prompts_for_group"))
             else []
+        )
+        skill_prompts = [
+            *pinned_md_prompts,
+            *(
+                [
+                    s["prompt"]
+                    for s in self.skill_store.match(
+                        clean_text,
+                        group_id=event.group_id,
+                        enabled_skills=workspace.enabled_skills,
+                        style_mode=workspace.style_mode,
+                    )
+                ]
+                if self.skill_store
+                else []
+            ),
+        ]
+        skill_catalog = (
+            []
+            if pinned_md_prompts
+            else (
+                self.skill_store.catalog_for_group(
+                    event.group_id, enabled_skills=workspace.enabled_skills
+                )
+                if (self.skill_store and hasattr(self.skill_store, "catalog_for_group"))
+                else []
+            )
         )
 
         task_note = ""
